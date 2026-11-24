@@ -90,7 +90,7 @@ WHERE o.OrderDate >= '2026-01-01'                          -- Step 2a: SARGable 
 * **Always use [`SCOPE_IDENTITY()`](https://learn.microsoft.com/en-us/sql/t-sql/functions/scope-identity-transact-sql?view=sql-server-ver17)—never `@@IDENTITY`:** `SCOPE_IDENTITY()` returns the ID created by *your* insert, not a background trigger.
 * **Keep transactions short:** Do validation, lookups, and external REST/AI calls **outside** `BEGIN TRANSACTION`.
 * **Use `#TempTables` for large datasets, `@TableVariables` only for tiny ones (~100 rows or fewer).**
-* **Prevent SQL Injection in dynamic SQL with [`sp_executesql`](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-executesql-transact-sql?view=sql-server-ver17):**
+* **Prevent SQL Injection in dynamic SQL with [`sp_executesql`](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-executesql-transact-sql?view=sql-server-ver17):** Never concatenate user input directly into a SQL string (always check AI-generated dynamic SQL for this!).
   ```sql
   -- Step 1: Define parameterized SQL string
   DECLARE @sql NVARCHAR(MAX) = N'SELECT OrderID, OrderTotal FROM dbo.Orders WHERE CustomerID = @CustID;';
@@ -499,66 +499,226 @@ WHERE CustomerName LIKE 'S%'                                        -- Step 1: I
 ```
 
 ### 10. AI-Assisted Authoring (GitHub Copilot & MCP)
-* **[GitHub Copilot in SSMS](https://learn.microsoft.com/en-us/ssms/github-copilot/overview) & VS Code:** Uses schema metadata to write T-SQL and explain execution plans.
-* **`.github/copilot-instructions.md`:** Stores team T-SQL naming and security standards.
-* **`.vscode/mcp.json`:** Configures SQL MCP endpoints for VS Code AI assistants. Always review AI-generated SQL in a test environment first.
+* **[GitHub Copilot in SSMS](https://learn.microsoft.com/en-us/ssms/github-copilot/overview) & VS Code:** Uses schema metadata to write T-SQL and explain execution plans. Always check AI-generated dynamic SQL for proper `sp_executesql` parameterization.
+* **Repository Instructions (`.github/copilot-instructions.md`):** Stored at the repo root; applies team T-SQL naming and security standards to everyone automatically.
+* **Prompt Files (`.github/prompts/*.prompt.md`):** Reusable prompt templates for specific tasks (e.g., security reviews) referenced in Copilot Chat.
+* **MCP Config (`.vscode/mcp.json`):** Configures SQL MCP endpoints for VS Code AI assistants.
 
 ---
 
 ## Part 2: Secure, Optimize, and Deploy Database Solutions (Domain 2: 35–40%)
 
-### 1. Always Encrypted vs. Dynamic Data Masking vs. Row-Level Security
+### 1. Encryption Layers: TDE vs. Cell-Level vs. Always Encrypted
 
-| Feature | Who Is Restricted? | How It Works |
+| Encryption Type | What It Protects | Key Exam Fact |
 | :--- | :--- | :--- |
-| **[Always Encrypted](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-database-engine?view=sql-server-ver17)** | **DBAs & cloud admins** | Client driver encrypts data *before* SQL sees it. Uses **Column Master Key (CMK)** in Azure Key Vault + **Column Encryption Key (CEK)** in SQL. |
-| **[Dynamic Data Masking (DDM)](https://learn.microsoft.com/en-us/sql/relational-databases/security/dynamic-data-masking?view=sql-server-ver17)** | **App users / support staff** | Plaintext on disk; masked in query output unless user has `GRANT UNMASK`. |
-| **[Row-Level Security (RLS)](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security?view=sql-server-ver17)** | **Multi-tenant / regional users** | Inline TVF + `CREATE SECURITY POLICY` (`FILTER PREDICATE` for reads, `BLOCK PREDICATE` for writes). |
+| **[Transparent Data Encryption (TDE)](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/transparent-data-encryption?view=sql-server-ver17)** | **Data at rest** (data files, transaction logs, backups on disk) | Automatic and transparent to apps. Uses a Database Encryption Key (DEK) protected by a certificate in `master`. **Does NOT stop authorized DBAs or users from reading plaintext via `SELECT`.** |
+| **[Cell-Level Encryption](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/encrypt-a-column-of-data?view=sql-server-ver17)** | Specific sensitive columns inside T-SQL | Uses `ENCRYPTBYKEY` / `DECRYPTBYKEY` with a symmetric key protected by a certificate. SQL Server handles encryption/decryption. |
+| **[Always Encrypted](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-database-engine?view=sql-server-ver17)** | Data **at rest, in transit, and in memory** | **Client driver** encrypts/decrypts data—SQL Server and DBAs only ever see ciphertext. Requires client driver support. |
+
+* **Always Encrypted Modes:**
+  * **`DETERMINISTIC`:** Same plaintext always produces the same ciphertext. Allows `=` equality lookups, joins, and indexing (requires a `BIN2` collation on string columns).
+  * **`RANDOMIZED`:** Different ciphertext every time (more secure). No `=`, joins, or indexing—unless using **Always Encrypted with Secure Enclaves** (which unlocks `LIKE`, range comparisons `>`/`<`, and in-place encryption).
 
 ```sql
--- 1. DYNAMIC DATA MASKING
-CREATE TABLE dbo.Employees (
-    EmpID INT IDENTITY(1,1) PRIMARY KEY,
-    Email NVARCHAR(100) MASKED WITH (FUNCTION = 'email()') NULL,
-    CardNumber VARCHAR(19) MASKED WITH (FUNCTION = 'partial(0, "XXXX-XXXX-XXXX-", 4)') NULL
-);
-GRANT UNMASK TO FinanceAnalystRole; -- Step 1: Allow Finance to see real values
+-- 1. ALWAYS ENCRYPTED SETUP
+-- Step 1: Register Column Master Key (CMK) stored outside SQL (e.g., Azure Key Vault)
+CREATE COLUMN MASTER KEY MyCMK
+WITH (KEY_STORE_PROVIDER_NAME = 'AZURE_KEY_VAULT', KEY_PATH = 'https://mykeyvault.vault.azure.net/keys/MyCMK/abc123');
 
--- 2. ROW-LEVEL SECURITY
--- Step 1: Create Inline TVF checking SESSION_CONTEXT
+-- Step 2: Create Column Encryption Key (CEK) encrypted by the CMK
+CREATE COLUMN ENCRYPTION KEY MyCEK
+WITH VALUES (COLUMN_MASTER_KEY = MyCMK, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = 0x01700000016C006F00...);
+
+-- Step 3: Create table with DETERMINISTIC (for SSN lookups) and RANDOMIZED (for Salary)
+CREATE TABLE dbo.Employees (
+    EmployeeID INT PRIMARY KEY,
+    SSN CHAR(11) COLLATE Latin1_General_BIN2
+        ENCRYPTED WITH (ENCRYPTION_TYPE = DETERMINISTIC, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256', COLUMN_ENCRYPTION_KEY = MyCEK),
+    Salary MONEY
+        ENCRYPTED WITH (ENCRYPTION_TYPE = RANDOMIZED, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256', COLUMN_ENCRYPTION_KEY = MyCEK)
+);
+
+-- 2. CELL-LEVEL ENCRYPTION (Inside T-SQL)
+-- Step 1: Create Database Master Key -> Certificate -> Symmetric Key
+CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'StrongPassword123!';
+CREATE CERTIFICATE SensitiveDataCert WITH SUBJECT = 'Certificate for sensitive data';
+CREATE SYMMETRIC KEY SensitiveDataKey WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE SensitiveDataCert;
+
+-- Step 2: Open key, encrypt during INSERT, and close key
+OPEN SYMMETRIC KEY SensitiveDataKey DECRYPTION BY CERTIFICATE SensitiveDataCert;
+INSERT INTO dbo.CustomerData (CustomerID, CreditCardNumber)
+VALUES (1, ENCRYPTBYKEY(KEY_GUID('SensitiveDataKey'), '4111-1111-1111-1111'));
+CLOSE SYMMETRIC KEY SensitiveDataKey;
+
+-- Step 3: Open key, decrypt during SELECT, and close key
+OPEN SYMMETRIC KEY SensitiveDataKey DECRYPTION BY CERTIFICATE SensitiveDataCert;
+SELECT CustomerID, CONVERT(VARCHAR(20), DECRYPTBYKEY(CreditCardNumber)) AS CardNumber FROM dbo.CustomerData;
+CLOSE SYMMETRIC KEY SensitiveDataKey;
+```
+
+### 2. Dynamic Data Masking (DDM) & Row-Level Security (RLS)
+
+* **[Dynamic Data Masking](https://learn.microsoft.com/en-us/sql/relational-databases/security/dynamic-data-masking?view=sql-server-ver17):** Plaintext on disk; masked in query results unless the user has `UNMASK`. Functions: `default()` (`XXXX` / `0` / `1900-01-01`), `email()`, `partial(prefix, "pad", suffix)`, and `random(start, end)`.
+* **[Row-Level Security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security?view=sql-server-ver17):** Inline TVF bound via `SECURITY POLICY`. **`FILTER PREDICATE`** silently hides unauthorized rows on reads/updates/deletes; **`BLOCK PREDICATE`** blocks unauthorized writes with an error.
+
+```sql
+-- 1. DYNAMIC DATA MASKING + GRANULAR UNMASK
+ALTER TABLE dbo.Customers ALTER COLUMN DateOfBirth ADD MASKED WITH (FUNCTION = 'default()');
+ALTER TABLE dbo.Customers ALTER COLUMN DateOfBirth DROP MASKED;
+
+-- Grant UNMASK at schema, table, or single-column level
+GRANT UNMASK ON SCHEMA::Sales TO SalesManager;
+GRANT UNMASK ON dbo.Customers(Phone) TO TelemarketingTeam;
+
+-- 2. MULTI-TENANT & ROLE-BASED RLS
+CREATE SCHEMA Security;
+GO
+-- Step 1: Create Inline TVF checking SESSION_CONTEXT (or DATABASE_PRINCIPAL_ID() / IS_MEMBER())
 CREATE FUNCTION Security.fn_TenantFilter(@TenantID AS INT)
 RETURNS TABLE WITH SCHEMABINDING AS
     RETURN SELECT 1 AS fn_result WHERE @TenantID = CAST(SESSION_CONTEXT(N'TenantID') AS INT);
 GO
--- Step 2: Bind function to table with Security Policy
+-- Step 2: Bind Filter & Block predicates to table
 CREATE SECURITY POLICY Security.TenantPolicy
     ADD FILTER PREDICATE Security.fn_TenantFilter(TenantID) ON dbo.Orders,
-    ADD BLOCK PREDICATE Security.fn_TenantFilter(TenantID) ON dbo.Orders AFTER INSERT;
+    ADD BLOCK PREDICATE Security.fn_TenantFilter(TenantID) ON dbo.Orders AFTER INSERT,
+    ADD BLOCK PREDICATE Security.fn_TenantFilter(TenantID) ON dbo.Orders AFTER UPDATE
+WITH (STATE = ON);
+GO
+-- Step 3: App sets session context on connection
+EXEC sp_set_session_context @key = N'TenantID', @value = 42;
+GO
+
+-- 3. HIERARCHICAL RLS (Managers see their own + all direct/indirect reports' rows)
+CREATE FUNCTION Security.fn_HierarchyPredicate(@OwnerID INT)
+RETURNS TABLE WITH SCHEMABINDING AS
+RETURN
+    WITH EmployeeHierarchy AS (
+        SELECT EmployeeID, ManagerID FROM dbo.Employees WHERE EmployeeID = DATABASE_PRINCIPAL_ID()
+        UNION ALL
+        SELECT e.EmployeeID, e.ManagerID FROM dbo.Employees AS e
+        INNER JOIN EmployeeHierarchy AS h ON e.ManagerID = h.EmployeeID
+    )
+    SELECT 1 AS fn_Result WHERE @OwnerID IN (SELECT EmployeeID FROM EmployeeHierarchy);
 ```
 
-### 2. Permissions, Passwordless Identity & Azure Monitor
-* **Permissions:** `GRANT` gives access, `REVOKE` removes it, `DENY` blocks it (**`DENY` always overrides `GRANT`**).
-* **Passwordless Auth:** Use **Microsoft Entra Managed Identity**, **Azure Key Vault**, and [`CREATE DATABASE SCOPED CREDENTIAL`](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-scoped-credential-transact-sql?view=sql-server-ver17).
-* **Observability ([Azure Monitor](https://learn.microsoft.com/en-us/azure/azure-sql/database/metrics-diagnostic-telemetry-logging-streaming-export-configure)):** Send Azure SQL Auditing & Diagnostic Settings to **Log Analytics** (query with KQL); monitor Data API builder (DAB) and app latency in **Application Insights**.
+### 3. Permissions, Microsoft Entra Auth, Auditing & Network Isolation
 
-### 3. Performance Tuning: Query Store, DMVs & Parameter Sniffing
+* **Permissions:** Hierarchy is Server → Database → Schema → Object. Granting on a **schema** covers all current *and future* objects. **`DENY` always overrides `GRANT`**.
+* **Passwordless Auth:** Use **Microsoft Entra Managed Identity**, **Azure Key Vault**, and [`CREATE DATABASE SCOPED CREDENTIAL`](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-scoped-credential-transact-sql?view=sql-server-ver17).
+* **Auditing & Compliance:**
+  * **SQL Server Audit:** Extended Events → Files / Windows Logs (`QUEUE_DELAY`, `ON_FAILURE = SHUTDOWN` for strict compliance). Query with `fn_get_audit_file`.
+  * **Azure SQL Auditing:** Writes to **Blob Storage**, **Log Analytics** (query with KQL), or **Event Hubs**.
+  * **SQL in Fabric:** Uses Fabric Activity Logging + **Microsoft Purview**.
+  * **Key Audit Groups:** `SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP`, `FAILED_DATABASE_AUTHENTICATION_GROUP`, `DATABASE_PERMISSION_CHANGE_GROUP`, `DATABASE_ROLE_MEMBER_CHANGE_GROUP`, `BATCH_COMPLETED_GROUP`, `SCHEMA_OBJECT_CHANGE_GROUP`.
+  * **Data Classification & Defender for SQL:** Tag sensitive columns (`ADD SENSITIVITY CLASSIFICATION`) and enable **Microsoft Defender for SQL** for threat detection and vulnerability assessments.
+* **Network Isolation:** Use `sp_set_firewall_rule` only for **public** IPv4 ranges. For private VNet/App Service traffic (`10.x.x.x`), use **Azure Private Endpoint** and disable public access.
+
+```sql
+-- Step 1: Schema-level role permissions + Passwordless Entra Managed Identity
+CREATE ROLE DataReaders;
+GRANT SELECT ON SCHEMA::Sales TO DataReaders;
+CREATE USER [MyWebApp] FROM EXTERNAL PROVIDER;
+ALTER ROLE db_datareader ADD MEMBER [MyWebApp];
+-- Connection String: Server=tcp:myserver.database.windows.net,1433;Database=mydb;Authentication=Active Directory Managed Identity;Encrypt=True;
+
+-- Step 2: SQL Server Audit Setup & Querying Local Audit Logs
+CREATE SERVER AUDIT SecurityAudit
+TO FILE (FILEPATH = 'C:\AuditLogs\', MAXSIZE = 100 MB, MAX_ROLLOVER_FILES = 10)
+WITH (QUEUE_DELAY = 1000, ON_FAILURE = CONTINUE);
+ALTER SERVER AUDIT SecurityAudit WITH (STATE = ON);
+
+CREATE DATABASE AUDIT SPECIFICATION DatabaseAuditSpec FOR SERVER AUDIT SecurityAudit
+    ADD (SELECT, INSERT, UPDATE, DELETE ON dbo.SensitiveData BY public),
+    ADD (DATABASE_ROLE_MEMBER_CHANGE_GROUP)
+WITH (STATE = ON);
+
+SELECT event_time, action_id, succeeded, session_server_principal_name AS UserName, object_name, statement
+FROM fn_get_audit_file('C:\AuditLogs\*.sqlaudit', DEFAULT, DEFAULT)
+WHERE event_time > DATEADD(DAY, -7, GETUTCDATE())
+ORDER BY event_time DESC;
+
+-- Step 3: Firewall Rule (Public IPv4 only; use Private Endpoint for private VNet traffic)
+EXECUTE sp_set_firewall_rule @name = N'AllowCorporateOffice', @start_ip_address = '203.0.113.10', @end_ip_address = '203.0.113.20';
+```
+
+```kql
+// Query Azure SQL Audit Logs in Log Analytics (KQL)
+AzureDiagnostics
+| where Category == "SQLSecurityAuditEvents"
+| where TimeGenerated > ago(7d)
+| where action_name_s == "SELECT"
+| summarize count() by client_ip_s, server_principal_name_s
+| order by count_ desc
+```
+
+### 4. Securing AI Endpoints (Managed Identity + Logging)
+
+1. Enable **Managed Identity** on Azure SQL Server and assign it the **`Cognitive Services User`** RBAC role on Azure OpenAI.
+2. Create a `DATABASE SCOPED CREDENTIAL` using `IDENTITY = 'Managed Identity'` (`https://cognitiveservices.azure.com/` for Azure OpenAI; `https://ml.azure.com/` for Azure ML).
+3. Wrap AI calls in a stored procedure, grant `EXECUTE` only to a dedicated role (`AIFeatureUsers`), and log every call.
+
+```sql
+-- Step 1: Create Managed Identity credential and audit log table
+CREATE DATABASE SCOPED CREDENTIAL AzureOpenAICredential
+WITH IDENTITY = 'Managed Identity', SECRET = '{"resourceId": "https://cognitiveservices.azure.com/"}';
+
+CREATE TABLE dbo.AIEndpointLog (
+    LogID INT IDENTITY PRIMARY KEY, CallTimestamp DATETIME2 DEFAULT SYSUTCDATETIME(),
+    CallerPrincipal NVARCHAR(128) DEFAULT ORIGINAL_LOGIN(), EndpointName NVARCHAR(256),
+    InputLength INT, ResponseStatus INT, DurationMs INT
+);
+GO
+
+-- Step 2: Secure wrapper procedure with real status logging and JSON_QUERY for embedding array
+CREATE PROCEDURE dbo.GetEmbeddingWithLogging
+    @InputText NVARCHAR(MAX),
+    @Embedding NVARCHAR(MAX) OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @StartTime DATETIME2 = SYSUTCDATETIME(), @response NVARCHAR(MAX), @status INT;
+
+    EXEC @status = sp_invoke_external_rest_endpoint
+        @url = N'https://myopenai.openai.azure.com/openai/deployments/text-embedding/embeddings?api-version=2024-02-01',
+        @method = 'POST', @payload = JSON_OBJECT('input': @InputText),
+        @credential = AzureOpenAICredential, @response = @response OUTPUT;
+
+    INSERT INTO dbo.AIEndpointLog (EndpointName, InputLength, ResponseStatus, DurationMs)
+    VALUES ('text-embedding', LEN(@InputText), CASE WHEN @status = 0 THEN 200 ELSE @status END,
+            DATEDIFF(MILLISECOND, @StartTime, SYSUTCDATETIME()));
+
+    -- Use JSON_QUERY (not JSON_VALUE!) because an embedding is a JSON array inside $.result
+    IF @status = 0
+        SET @Embedding = JSON_QUERY(@response, '$.result.data[0].embedding');
+END;
+GO
+
+-- Step 3: Grant least-privilege EXECUTE via a dedicated AI role
+CREATE ROLE AIFeatureUsers;
+GRANT EXECUTE ON dbo.GetEmbeddingWithLogging TO AIFeatureUsers;
+ALTER ROLE AIFeatureUsers ADD MEMBER [app-service-identity];
+```
+
+### 5. Performance Tuning: Query Store, DMVs & Parameter Sniffing
 * **[Query Store](https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store?view=sql-server-ver17):** Tracks query history and plans over time. Fix regressions with **no code change** using `EXEC sp_query_store_force_plan @query_id = 12, @plan_id = 34;`.
 * **[DMVs](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/system-dynamic-management-views?view=sql-server-ver17):** Live diagnostics (`sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_os_wait_stats`).
 * **Parameter Sniffing:** Fix bad cached plans via **Query Store plan forcing**, `OPTION (RECOMPILE)`, or `OPTION (OPTIMIZE FOR UNKNOWN)`.
 
-### 4. Isolation Levels & Concurrency
+### 6. Isolation Levels & Concurrency
 * **Pessimistic (Locks):** `READ UNCOMMITTED` (`NOLOCK`, dirty reads) → `READ COMMITTED` (on-prem default) → `REPEATABLE READ` → `SERIALIZABLE` (strictest, range locks).
 * **Optimistic (Row Versioning in `tempdb`):**
   * **[RCSI](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-transaction-isolation-level-transact-sql?view=sql-server-ver17):** Default in Azure SQL & SQL in Fabric. Readers don't block writers; writers don't block readers.
   * **Snapshot Isolation:** Freezes data as of transaction start; concurrent updates to the same row fail with an **update conflict error**.
 
-### 5. CI/CD Deployment: SQL Projects, DACPACs & OIDC
+### 7. CI/CD Deployment: SQL Projects, DACPACs & OIDC
 * **[SDK-Style SQL Project (`Microsoft.Build.Sql`)](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/sql-database-projects):** Builds `.dacpac` (state-based). Put static lookup rows in `Script.PostDeployment.sql` (`MERGE`).
 * **Testing:** `tSQLt` (`tSQLt.FakeTable`) for unit tests; container `.dacpac` deploy for integration tests.
 * **[`SqlPackage`](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage):** `DeployReport` previews changes; `DriftReport` detects manual production hotfixes.
 * **Passwordless GitHub Actions:** Use **OpenID Connect (OIDC)** with Microsoft Entra ID (short-lived tokens, no stored secrets).
 
-### 6. Tracking Data Changes: CT vs. CDC vs. CES
+### 8. Tracking Data Changes: CT vs. CDC vs. CES
 
 | Feature | What It Records | Best Exam Scenario |
 | :--- | :--- | :--- |
@@ -710,8 +870,11 @@ ELSE
 
 ## Part 5: Data API Builder (DAB) & SQL MCP Server (Domain 2: 35–40%)
 
-* **[Data API Builder (`dab-config.json`)](https://learn.microsoft.com/en-us/azure/data-api-builder/):** Exposes **REST** (`/api` with `$select`, `$filter`, `$orderby`, `$first`/`$after`), **GraphQL** (`/graphql` for fetching related tables in 1 call), and **SQL MCP Server** (`/mcp`). Views require `--source.key-fields`. Enable L1/L2 **[Caching](https://learn.microsoft.com/en-us/azure/data-api-builder/feature-availability#caching)** (`"cache": { "enabled": true, "ttl-seconds": 60 }`), host on **[Azure Container Apps](https://learn.microsoft.com/en-us/azure/data-api-builder/deployment/azure-container-apps)**, and monitor with **Application Insights**.
-* **SQL MCP Server:** Exposes 6 safe tools (`describe_entities`, `read_records`, `create_record`, `update_record`, `delete_record`, `execute_entity`) with **no DDL / raw SQL**. To prevent an agent from deleting rows, omit `delete` from the agent's role permissions in `dab-config.json`.
+* **[Data API Builder (`dab-config.json`)](https://learn.microsoft.com/en-us/azure/data-api-builder/):** Exposes **REST** (`/api` with `$select`, `$filter`, `$orderby`, `$first`/`$after`), **GraphQL** (`/graphql` for fetching related tables in 1 call), and **SQL MCP Server** (`/mcp`).
+  * **Row-Level Database Policies:** Restrict rows per role directly in `dab-config.json` (e.g., `"policy": { "database": "@item.IsPublic eq true" }` for `anonymous`).
+  * **Views:** Always require `--source.key-fields`.
+  * **[Caching](https://learn.microsoft.com/en-us/azure/data-api-builder/feature-availability#caching):** Enable L1/L2 caching (`"cache": { "enabled": true, "ttl-seconds": 60 }`), host on **[Azure Container Apps](https://learn.microsoft.com/en-us/azure/data-api-builder/deployment/azure-container-apps)**, and monitor with **Application Insights**.
+* **SQL MCP Server:** Exposes 6 safe tools (`describe_entities`, `read_records`, `create_record`, `update_record`, `delete_record`, `execute_entity`) with **no DDL / raw SQL**. Enforce `azure-identity` auth, restrict `allowedOperations` (omit `delete`), block sensitive tables (`deniedTables`), and cap `maxRowsReturned`.
 
 ```bash
 # Step 1: Initialize config; Step 2: Expose table & view with role permissions; Step 3: Start server
@@ -732,9 +895,11 @@ dab start
 | Zero-ETL mirroring of operational SQL tables into OneLake Delta Parquet | **SQL Database in Microsoft Fabric** |
 | Query past prices as of any point in time | **Temporal Table** (`SYSTEM_VERSIONING = ON` + `FOR SYSTEM_TIME AS OF`) |
 | Cryptographically prove to auditors no one altered records | **Ledger Table** (`WITH (LEDGER = ON)`) |
+| Encrypt database files & backups on disk automatically | **Transparent Data Encryption (TDE)** |
 | Ensure DBAs and cloud admins can never read sensitive data | **Always Encrypted** (CMK in Azure Key Vault) |
 | Hide credit card/salary from support staff, let Finance see all | **Dynamic Data Masking** + `GRANT UNMASK` |
-| Ensure each tenant only sees their own rows | **Row-Level Security** (`SECURITY POLICY` + Inline TVF) |
+| Ensure each tenant or manager only sees their own rows | **Row-Level Security** (`SECURITY POLICY` + Inline TVF) |
+| Private `10.x.x.x` VNet access to Azure SQL with no public IPs | **Azure Private Endpoint** |
 | Query got slower after a deploy; fix with no code change | **Query Store** (`sp_query_store_force_plan`) |
 | Find changed primary keys only to re-embed vectors in batches | **Change Tracking** (`CHANGETABLE`) |
 | Capture both old and new values for ETL/audit | **Change Data Capture (CDC)** |
