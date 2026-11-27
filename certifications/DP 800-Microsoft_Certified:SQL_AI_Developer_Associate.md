@@ -178,7 +178,7 @@ SELECT @CreatedID AS CreatedOrderID;
 
 | Platform | Service Type | Key Features & When to Pick It |
 | :--- | :--- | :--- |
-| **[Azure SQL Database](https://learn.microsoft.com/en-us/azure/azure-sql/database/sql-database-paas-overview)** | **PaaS** (Managed DB) | Best for modern cloud apps. Includes **[Hyperscale](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tier-hyperscale)** (auto-expanding storage with no fixed size limit) and **[Serverless](https://learn.microsoft.com/en-us/azure/azure-sql/database/serverless-tier-overview)** (auto-scales compute and **auto-pauses** when idle—pay only for storage). |
+| **[Azure SQL Database](https://learn.microsoft.com/en-us/azure/azure-sql/database/sql-database-paas-overview)** | **PaaS** (Managed DB) | Best for modern cloud apps. Includes **[Hyperscale](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tier-hyperscale)** (auto-expanding storage up to 128 TB) and **[Serverless](https://learn.microsoft.com/en-us/azure/azure-sql/database/serverless-tier-overview)** (auto-scales compute and **auto-pauses** when idle—pay only for storage). |
 | **[Azure SQL Managed Instance](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/sql-managed-instance-paas-overview)** | **PaaS** (Managed Instance) | Near 100% SQL Server Enterprise compatibility. Supports **SQL Server Agent**, **Service Broker**, **Database Mail**, **Linked Servers**, cross-DB 3-part naming (`DB.Schema.Table`), and native VNet isolation. |
 | **[SQL Server on Azure VM](https://learn.microsoft.com/en-us/azure/azure-sql/virtual-machines/windows/sql-server-on-azure-vm-iaas-what-is-overview)** | **IaaS** (OS + SQL control) | Full Windows/Linux OS control. Install **SQL IaaS Agent Extension** for automated backups, patching, Key Vault integration, and Best Practices Assessment. Supports Always On Availability Groups & FCI. |
 | **[SQL Database in Microsoft Fabric](https://learn.microsoft.com/en-us/fabric/database/sql/overview)** | **SaaS** (Azure SQL engine) | **Automatic Mirroring** copies `INSERT`/`UPDATE`/`DELETE` changes into **OneLake as Delta Parquet files** with zero ETL. Query via the read-only **SQL Analytics Endpoint** (supports 3-part cross-DB joins with Lakehouses/Warehouses). |
@@ -499,6 +499,7 @@ WHERE CustomerName LIKE 'S%'                                        -- Step 1: I
 ```
 
 ### 10. AI-Assisted Authoring (GitHub Copilot & MCP)
+
 * **[GitHub Copilot in SSMS](https://learn.microsoft.com/en-us/ssms/github-copilot/overview) & VS Code:** Uses schema metadata to write T-SQL and explain execution plans. Always check AI-generated dynamic SQL for proper `sp_executesql` parameterization.
 * **Repository Instructions (`.github/copilot-instructions.md`):** Stored at the repo root; applies team T-SQL naming and security standards to everyone automatically.
 * **Prompt Files (`.github/prompts/*.prompt.md`):** Reusable prompt templates for specific tasks (e.g., security reviews) referenced in Copilot Chat.
@@ -701,140 +702,482 @@ GRANT EXECUTE ON dbo.GetEmbeddingWithLogging TO AIFeatureUsers;
 ALTER ROLE AIFeatureUsers ADD MEMBER [app-service-identity];
 ```
 
-### 5. Performance Tuning: Query Store, DMVs & Parameter Sniffing
-* **[Query Store](https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store?view=sql-server-ver17):** Tracks query history and plans over time. Fix regressions with **no code change** using `EXEC sp_query_store_force_plan @query_id = 12, @plan_id = 34;`.
-* **[DMVs](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/system-dynamic-management-views?view=sql-server-ver17):** Live diagnostics (`sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_os_wait_stats`).
-* **Parameter Sniffing:** Fix bad cached plans via **Query Store plan forcing**, `OPTION (RECOMPILE)`, or `OPTION (OPTIMIZE FOR UNKNOWN)`.
+### 5. Azure SQL Resource Models, Service Tiers, Automatic Tuning & ADR
 
-### 6. Isolation Levels & Concurrency
-* **Pessimistic (Locks):** `READ UNCOMMITTED` (`NOLOCK`, dirty reads) → `READ COMMITTED` (on-prem default) → `REPEATABLE READ` → `SERIALIZABLE` (strictest, range locks).
-* **Optimistic (Row Versioning in `tempdb`):**
-  * **[RCSI](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-transaction-isolation-level-transact-sql?view=sql-server-ver17):** Default in Azure SQL & SQL in Fabric. Readers don't block writers; writers don't block readers.
-  * **Snapshot Isolation:** Freezes data as of transaction start; concurrent updates to the same row fail with an **update conflict error**.
+When configuring [Azure SQL Database](https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tiers-sql-database-vcore), pick **one resource model**, **one service tier**, and **one compute tier**:
+* **vCore Model (Recommended):** Choose CPU (vCores), memory, and storage independently. Maps cleanly to on-premises hardware.
+* **DTU Model (Legacy/Simple):** Bundles CPU, memory, and I/O into a single unit (**Basic, Standard, Premium**).
 
-### 7. CI/CD Deployment: SQL Projects, DACPACs & OIDC
-* **[SDK-Style SQL Project (`Microsoft.Build.Sql`)](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/sql-database-projects):** Builds `.dacpac` (state-based). Put static lookup rows in `Script.PostDeployment.sql` (`MERGE`).
-* **Testing:** `tSQLt` (`tSQLt.FakeTable`) for unit tests; container `.dacpac` deploy for integration tests.
-* **[`SqlPackage`](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage):** `DeployReport` previews changes; `DriftReport` detects manual production hotfixes.
-* **Passwordless GitHub Actions:** Use **OpenID Connect (OIDC)** with Microsoft Entra ID (short-lived tokens, no stored secrets).
+| Service Tier (vCore) | Architecture | Best For (Exam Keywords) |
+| :--- | :--- | :--- |
+| **General Purpose** | Compute node separate from data files on Azure Blob Storage. | Budget-friendly default for most standard business workloads. |
+| **Business Critical** | Compute + local SSDs in an Always On Availability Group (3 secondary replicas). | **Lowest I/O latency (1–2 ms)**, highest IOPS, fastest failover, and **1 free read-only replica** for reporting (~2.7× cost of GP). |
+| **Hyperscale** | Decoupled storage with page servers & multi-tier cache (0–4 HA replicas + named read replicas). | **Databases over 4 TB (up to 128 TB)**, rapid growth, and fast scaling without copying data. Pay only for allocated storage. |
 
-### 8. Tracking Data Changes: CT vs. CDC vs. CES
+* **Compute Tiers:** **Provisioned** (fixed vCores, predictable hourly cost) vs. **Serverless** (auto-scales vCores per second; in General Purpose it **auto-pauses** when idle so you pay only for storage).
+* **Database Configurations & [Automatic Tuning](https://learn.microsoft.com/en-us/azure/azure-sql/database/automatic-tuning-overview):**
+  * `MAXDOP`: Limits CPU threads per query (Azure SQL defaults to `8`).
+  * `OPTIMIZE_FOR_AD_HOC_WORKLOADS`: Stores a tiny plan stub on the 1st run of an ad-hoc query to save plan cache memory.
+  * Automatic Tuning: `FORCE_LAST_GOOD_PLAN` (**ON by default**), `CREATE_INDEX` (**OFF**), `DROP_INDEX` (**OFF**).
+  * **[Accelerated Database Recovery (ADR)](https://learn.microsoft.com/en-us/sql/relational-databases/accelerated-database-recovery-concepts?view=sql-server-ver17):** Always ON in Azure SQL Database for instant crash recovery using the in-database **Persistent Version Store (PVS)**.
+
+```sql
+-- Step 1: Configure MAXDOP, Ad-Hoc optimization, and Automatic Tuning
+ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 4;
+ALTER DATABASE SCOPED CONFIGURATION SET OPTIMIZE_FOR_AD_HOC_WORKLOADS = ON;
+ALTER DATABASE CURRENT SET AUTOMATIC_TUNING (FORCE_LAST_GOOD_PLAN = ON, CREATE_INDEX = ON, DROP_INDEX = OFF);
+
+-- Step 2: Monitor ADR Persistent Version Store (PVS) space in write-heavy workloads
+SELECT DB_NAME(database_id) AS DatabaseName, persistent_version_store_size_kb
+FROM sys.dm_tran_persistent_version_store_stats;
+```
+
+### 6. Transaction Isolation Levels & Optimized Locking
+
+* **Concurrency Bugs:** **Dirty Read** (reading uncommitted data), **Nonrepeatable Read** (same row changes between 2 reads in one transaction), **Phantom Read** (new rows appear on a re-run `WHERE` query).
+* **Lock-Based Levels:**
+  * `READ UNCOMMITTED` (`NOLOCK`): No read locks, allows dirty reads.
+  * `READ COMMITTED`: Prevents dirty reads; allows nonrepeatable and phantom reads.
+  * `REPEATABLE READ`: Holds read locks until transaction ends; still allows phantom reads.
+  * `SERIALIZABLE`: Strictest—locks key ranges to stop phantoms, but highest blocking/deadlock risk (use only for strict cases like preventing double-booking).
+* **Row-Versioning Levels (Uses PVS in Azure SQL):**
+  * **[Read Committed Snapshot Isolation (RCSI)](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-transaction-isolation-level-transact-sql?view=sql-server-ver17):** Default in Azure SQL & Fabric. Readers read the last committed version so **readers never block writers and writers never block readers**.
+  * **`SNAPSHOT` Isolation:** Freezes data as of transaction start for consistent multi-query reads; raises an **update conflict error** if two transactions update the same row.
+* **Optimized Locking (Reduces Write-Write Blocking):**
+  * **Transaction ID (TID) Locking:** Locks a single Transaction ID instead of thousands of individual row locks.
+  * **Lock After Qualification (LAQ):** Checks `WHERE` against the latest committed version *before* locking, and only locks qualifying rows (requires RCSI).
+
+```sql
+-- Step up to SNAPSHOT isolation when multiple queries in one transaction need identical data
+SET TRANSACTION ISOLATION LEVEL SNAPSHOT;
+BEGIN TRANSACTION;
+    SELECT StockQuantity FROM dbo.Products WHERE ProductID = 10;
+    SELECT StockQuantity FROM dbo.Products WHERE ProductID = 10; -- Sees exact same value
+COMMIT TRANSACTION;
+```
+
+### 7. Execution Plans, DMVs, Query Store & Blocking/Deadlocks
+
+* **[Execution Plans](https://learn.microsoft.com/en-us/sql/relational-databases/performance/execution-plans?view=sql-server-ver17):** **Estimated Plan** (`SET SHOWPLAN_XML ON`, doesn't run query) vs. **Actual Plan** (`SET STATISTICS XML ON`, shows real rows & warnings).
+  * **4 Key Visual Clues:** (1) **Estimated vs. Actual Row Counts** mismatch = stale statistics; (2) **Key Lookup** = missing `INCLUDE` columns on nonclustered index; (3) **Thick Arrows** = huge row flow (look for Table/Index Scan); (4) **Index Seek** (fast targeted lookup) vs. **Scan** (reads every row).
+* **[Query Store](https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store?view=sql-server-ver17):** Stores data in **3 internal stores** (Plan Store, Runtime Stats Store, Wait Stats Store). Use **Regressed Queries** after deployments, **Queries With High Variation** for parameter sniffing, and **Query Performance Insight (QPI)** in Azure Portal. Default capture mode is `AUTO`; if it runs out of space, it silently switches to `READ_ONLY`.
+* **Blocking & Deadlocks (Error 1205):**
+  * **Blocking:** Find head blockers via `sys.dm_exec_requests` where `blocking_session_id <> 0`.
+  * **Deadlock:** Circular lock wait. SQL kills the cheapest transaction (**Error 1205**). On-prem: query `system_health` via `sys.dm_xe_sessions`; Azure SQL DB: create an Extended Events session for `sqlserver.database_xml_deadlock_report` and query `sys.dm_xe_database_sessions`. XML sections: `victim-list`, `process-list`, `resource-list`.
+  * **Prevent Deadlocks:** Access tables in the same consistent order, keep transactions short, use RCSI, index properly, and **add app retry logic for Error 1205**.
+
+```sql
+-- 1. DMV: Top 10 Most Expensive Cached Queries by CPU
+SELECT TOP (10) qs.execution_count, qs.total_worker_time / 1000 AS TotalCpuMs, st.text, qp.query_plan
+FROM sys.dm_exec_query_stats AS qs
+CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
+CROSS APPLY sys.dm_exec_query_plan(qs.plan_handle) AS qp
+ORDER BY qs.total_worker_time DESC;
+
+-- 2. DMV: Find Active Blocking & Head Blocker Right Now
+SELECT r.session_id AS BlockedID, r.blocking_session_id AS BlockerID, r.wait_type, t.text
+FROM sys.dm_exec_requests AS r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+WHERE r.blocking_session_id <> 0;
+
+-- 3. QUERY STORE: Force Plan, Attach Hints (Fix Parameter Sniffing), and Check Storage State
+EXEC sp_query_store_force_plan @query_id = 42, @plan_id = 17;
+EXEC sp_query_store_unforce_plan @query_id = 42, @plan_id = 17;
+EXEC sp_query_store_set_hints @query_id = 42, @query_hints = N'OPTION (RECOMPILE)';
+EXEC sp_query_store_clear_hints @query_id = 42;
+
+SELECT actual_state_desc, readonly_reason, current_storage_size_mb, max_storage_size_mb
+FROM sys.database_query_store_options;
+```
+
+### 8. Implement CI/CD by Using SQL Database Projects
+
+#### SDK-Style SQL Projects & Building a `.dacpac`
+A **[SQL Database Project (`.sqlproj`)](https://learn.microsoft.com/en-us/sql/tools/sql-database-projects/sql-database-projects)** stores your schema as individual `.sql` files in Git. Building it compiles a **`.dacpac`** file—a single, validated model of your entire database.
+* **Validation:** Checks T-SQL syntax and object references against a target SQL version (catches missing columns or SQL 2025 vector functions if targeting older `Sql140`).
+* **Project Formats:** Legacy **MSBuild / SSDT** (Visual Studio) vs. modern cross-platform **SDK-Style (`Microsoft.Build.Sql`)** used in VS Code and modern CI/CD.
+
+```bash
+# Step 1: Create SDK-style SQL project and compile into .dacpac
+dotnet new sqlproj -n MyDatabaseProject
+dotnet build MyDatabaseProject.sqlproj
+
+# Step 2: Install SqlPackage globally and publish to Azure SQL
+dotnet tool install --global microsoft.sqlpackage
+sqlpackage /Action:Publish \
+  /SourceFile:bin/Debug/MyDatabaseProject.dacpac \
+  /TargetConnectionString:"Server=myserver.database.windows.net;Database=mydb;Authentication=Active Directory Default"
+```
+
+#### Pre-Deployment, Post-Deployment & Reference Data Scripts
+* A project supports **at most one** `PreDeploy` script (runs *before* schema changes) and **at most one** `PostDeploy` script (runs *after* schema changes for reference data).
+* Use **SQLCMD `:r`** inside `PostDeploy.sql` to include multiple seed files, mark child seed scripts with `<Build Remove="..." />` and `<None Include="..." />` in `.sqlproj`, and write **idempotent `MERGE`** statements (safe to run on every deploy).
+
+```xml
+<!-- Inside MyDatabaseProject.sqlproj -->
+<ItemGroup>
+    <PreDeploy Include="prep-db.sql" />
+    <PostDeploy Include="PostDeploy.sql" />
+    <Build Remove="Scripts\PostDeployment\*.sql" />
+    <None Include="Scripts\PostDeployment\*.sql" />
+</ItemGroup>
+```
+
+```sql
+-- Inside PostDeploy.sql: pull in multiple seed files
+:r .\Scripts\PostDeployment\seed-statuses.sql
+:r .\Scripts\PostDeployment\seed-regions.sql
+
+-- Inside seed-statuses.sql: Idempotent MERGE
+MERGE INTO dbo.OrderStatuses AS target
+USING (VALUES (1, 'Pending'), (2, 'Shipped'), (3, 'Delivered')) AS source (StatusID, StatusName)
+    ON target.StatusID = source.StatusID
+WHEN MATCHED THEN UPDATE SET target.StatusName = source.StatusName
+WHEN NOT MATCHED THEN INSERT (StatusID, StatusName) VALUES (source.StatusID, source.StatusName);
+```
+
+#### Schema Drift, Previewing Changes & `DacpacVerify`
+**Schema Drift** is any gap between Git and the live database (manual `ALTER TABLE`, 2 AM hotfixes, or ORM changes). Commit **`.scmp`** Schema Compare files to Git for repeatable team drift checks.
+* **[`SqlPackage`](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage) Actions:** `/Action:Extract` (pulls live schema to files), `/Action:Script` (generates exact T-SQL without running it), `/Action:DeployReport` (XML report flagging `Create`, `Alter`, `Drop`, and high-risk **`TableDataMotion`**).
+* **`DacpacVerify`:** Compares two `.dacpac` files (useful when migrating from legacy SSDT to SDK-style).
+
+```bash
+# Extract live schema for drift check, preview T-SQL script, generate DeployReport XML, and compare dacpacs
+sqlpackage /Action:Extract /SourceConnectionString:"{conn}" /TargetFile:MyDatabaseProject /p:ExtractTarget=SchemaObjectType
+sqlpackage /Action:Script /SourceFile:bin/Debug/MyDatabaseProject.dacpac /TargetConnectionString:"{conn}" /OutputPath:Deployment.sql
+sqlpackage /Action:DeployReport /SourceFile:bin/Debug/MyDatabaseProject.dacpac /TargetConnectionString:"{conn}" /OutputPath:report.xml
+
+dotnet tool install -g microsoft.dacpacverify
+dacpacverify before.dacpac after.dacpac
+```
+
+#### CI/CD Pipelines (GitHub Actions / Azure DevOps), Passwordless OIDC & Governance
+* **2-Stage Pattern:** **Build** (compile `.dacpac`) → **Deploy** (publish `.dacpac` through Dev → Staging → Production).
+* **GitHub Actions:** Uses **`azure/sql-action`** (when paired with `azure/login`, automatically adds and removes a temporary Azure SQL firewall rule for the runner IP).
+* **Azure DevOps:** Uses `DotNetCoreCLI@2` + `PublishBuildArtifacts@1` + **`SqlAzureDacpacDeployment@1`**.
+* **Passwordless OIDC:** Authenticates using federated credentials (no stored client secret). Requires `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, and `permissions: id-token: write`. Pull centralized secrets from **Azure Key Vault** and scope production secrets to the `production` environment.
+* **Governance:** Configure **Environment Protection Rules** (Required Reviewers, Wait Timers, Deployment Branches = `main` only), **Branch Policies** (Build Validation on PRs, comment resolution), and **`.github/CODEOWNERS`** (`*.sql @db-team @dba-lead`).
+
+```yaml
+# .github/workflows/sql-deploy.yml
+name: Build and Deploy SQL Project
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  id-token: write    # Required for passwordless OIDC authentication with Azure
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build SQL project
+        run: dotnet build ./Database.sqlproj -o ./output
+      - name: Upload dacpac artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dacpac
+          path: ./output/Database.dacpac
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dacpac
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/sql-action@v2.3
+        with:
+          connection-string: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+          path: './Database.dacpac'
+          action: 'publish'
+```
+
+#### Database Unit & Integration Testing
+* **Visual Studio SSDT Unit Tests:** 3-part lifecycle (**Pre-test** seed → **Test** execute → **Post-test** cleanup). Common test conditions: **Row Count**, **Scalar Value**, and **Expected Schema**. Enable *"Automatically deploy the database project before unit tests are run"*.
+* **Run in CI/CD:** `VSTest@2` (Azure DevOps) or `dotnet test ./DatabaseTests/DatabaseTests.csproj` (GitHub Actions).
+* **`tSQLt`:** T-SQL-native unit testing framework that isolates tests using `tSQLt.FakeTable`.
+
+### 9. Tracking Data Changes: CDC vs. Change Tracking + Functions vs. CES
 
 | Feature | What It Records | Best Exam Scenario |
 | :--- | :--- | :--- |
-| **[Change Tracking (CT)](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-tracking-sql-server?view=sql-server-ver17)** | **Primary Key only** + operation (`I`, `U`, `D`). | Lightweight batch sync (e.g., find changed products to re-embed vectors). |
-| **[Change Data Capture (CDC)](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-data-capture-sql-server?view=sql-server-ver17)** | **Full before-and-after values** from transaction log. | Data warehouse ETL or audit pipelines needing old and new values. |
-| **[Change Event Streaming (CES)](https://learn.microsoft.com/en-us/sql/sql-server/change-event-streaming/overview?view=sql-server-ver17)** | Streams row changes as **real-time JSON to Event Hubs**. | Event-driven real-time apps or instant AI pipelines. |
+| **[Change Data Capture (CDC)](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-data-capture-sql-server?view=sql-server-ver17)** | **Full before-and-after values** from transaction log. | Compliance/audit records or data warehouse ETL where batch sync is acceptable. |
+| **[Change Tracking (CT)](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-tracking-sql-server?view=sql-server-ver17)** + **[Azure Functions SQL Trigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-azure-sql-trigger)** | **Primary Key only** + operation (`I`, `U`, `D`). | Event-driven microservices or batch re-embedding that only need current values (no history). |
+| **[Change Event Streaming (CES)](https://learn.microsoft.com/en-us/sql/sql-server/change-event-streaming/overview?view=sql-server-ver17)** | Streams committed changes as **real-time JSON directly to Azure Event Hubs** (zero polling). | Sub-second latency, high-throughput streaming, and real-time analytics/AI pipelines. |
 
 ```sql
--- Example: Query Change Tracking to find only rows changed since version 10
+-- 1. ENABLE CHANGE TRACKING (Required for CHANGETABLE & Azure Functions SQL Trigger)
+ALTER DATABASE [YourDatabase]
+SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 2 DAYS, AUTO_CLEANUP = ON);
+
+ALTER TABLE dbo.Orders ENABLE CHANGE_TRACKING;
+
+-- Query Change Tracking manually for batch sync since version 10:
 SELECT ct.ProductID, ct.SYS_CHANGE_OPERATION, p.Description
-FROM CHANGETABLE(CHANGES dbo.Products, 10) AS ct -- Step 1: Fetch changed PKs since version 10
-LEFT JOIN dbo.Products AS p ON ct.ProductID = p.ProductID; -- Step 2: Join current data for re-embedding
+FROM CHANGETABLE(CHANGES dbo.Products, 10) AS ct
+LEFT JOIN dbo.Products AS p ON ct.ProductID = p.ProductID;
+
+-- 2. ENABLE CHANGE EVENT STREAMING (CES) TO AZURE EVENT HUBS (System Stored Procedures)
+-- Step 1: Enable CES on the database
+EXEC sys.sp_enable_event_stream;
+
+-- Step 2: Create an event stream group pointing to Azure Event Hubs
+EXEC sys.sp_create_event_stream_group
+    @stream_group_name = N'MyOrderStream',
+    @destination_type = N'AzureEventHubsAmqp',
+    @destination_location = N'my-namespace.servicebus.windows.net/orders-eventhub',
+    @destination_credential = [MyEventHubCredential];
+
+-- Step 3: Add the Orders table so committed changes stream immediately as JSON events
+EXEC sys.sp_add_object_to_event_stream_group
+    @stream_group_name = N'MyOrderStream',
+    @object_name = N'dbo.Orders';
+```
+
+```csharp
+// Azure Functions SQL Trigger (React automatically to Change Tracking events in dbo.Orders)
+// Store SqlConnectionString in App Settings via Key Vault reference: @Microsoft.KeyVault(SecretUri=...)
+[FunctionName("OrderChangedTrigger")]
+public static void Run(
+    [SqlTrigger("[dbo].[Orders]", "SqlConnectionString")]
+    IReadOnlyList<SqlChange<Order>> changes,
+    ILogger log)
+{
+    foreach (var change in changes)
+    {
+        log.LogInformation($"Operation: {change.Operation}, Order ID: {change.Item.OrderId}");
+        if (change.Operation == SqlChangeOperation.Update)
+        {
+            ProcessOrderUpdate(change.Item);
+        }
+    }
+}
 ```
 
 ---
 
-## Part 3: Vector Search, Embeddings, and Hybrid Search (Domain 3: 25–30%)
+## Part 3: Vector Search, Embeddings, Full-Text & Hybrid Search (Domain 3: 25–30%)
 
-### 1. External Models & Generating Embeddings
-Register your Azure OpenAI / Microsoft Foundry model with [`CREATE EXTERNAL MODEL`](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-external-model-transact-sql?view=sql-server-ver17) and call [`AI_GENERATE_EMBEDDINGS`](https://learn.microsoft.com/en-us/sql/t-sql/functions/ai-generate-embeddings-transact-sql?view=sql-server-ver17) (plural `S`). Always embed queries with the **exact same model** used for table rows.
+### 1. Core AI Concepts, Model Quotas & External Models
+
+* **Tokens:** Models break text into chunks called tokens (e.g., `"hamburger"` → `"ham"`, `"bur"`, `"ger"`). Token limits govern how you chunk text and how much RAG context fits in a prompt.
+* **Azure OpenAI / Microsoft Foundry Quotas & Deployment Types:**
+  * **Quota:** Rate limits measured in **TPM (Tokens Per Minute)** and **RPM (Requests Per Minute)**. Exceeding TPM returns HTTP **`429` (Too Many Requests)**.
+  * **Deployment Types:** **Standard / Global Standard** (pay-per-token; Global routes worldwide for higher throughput; Data Zone stays within EU/US), **Provisioned Throughput (PTU)** (reserved low-latency capacity), and **Global Batch** (async 24h SLA at ~50% lower cost for massive offline embeddings).
+* **Database Master Key & Managed Identity Credential:**
+  * **Why a Database Master Key?** Acts like a locked safe inside your database. Even with Managed Identity, `CREATE DATABASE SCOPED CREDENTIAL` has a `SECRET` field that Azure SQL must encrypt before saving. Create it once per database.
+  * **Why Managed Identity?** Eliminates API keys. One single credential works for both `CREATE EXTERNAL MODEL` (embeddings) and `sp_invoke_external_rest_endpoint` (chat/RAG).
+* **External Models ([`CREATE EXTERNAL MODEL`](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-external-model-transact-sql?view=sql-server-ver17) / `ALTER EXTERNAL MODEL`):** First-class database objects storing endpoint URL, credential, model name, and dimensions. Manageable via permissions and CI/CD pipelines.
 
 ```sql
--- Step 1: Create Managed Identity credential
-CREATE DATABASE SCOPED CREDENTIAL [https://my-ai-foundry.openai.azure.com/]
-WITH IDENTITY = 'Managed Identity', SECRET = '{"resourceid":"https://cognitiveservices.azure.com"}';
+-- Step 1: Create Database Master Key once per database (encrypts credential secrets)
+IF NOT EXISTS (SELECT 1 FROM sys.symmetric_keys WHERE name = '##MS_DatabaseMasterKey##')
+    CREATE MASTER KEY ENCRYPTION BY PASSWORD = '<StrongPassword123!>';
+GO
 
--- Step 2: Register external embedding model
-CREATE EXTERNAL MODEL EmbedModel
+-- Step 2: Create Passwordless Managed Identity Credential (Preferred over API Keys)
+CREATE DATABASE SCOPED CREDENTIAL [https://<resource-name>.cognitiveservices.azure.com/]
+WITH IDENTITY = 'Managed Identity',
+     SECRET = '{"resourceid":"https://cognitiveservices.azure.com"}';
+GO
+
+-- (Alternative: API Key Credential — use only if Managed Identity is unavailable)
+-- CREATE DATABASE SCOPED CREDENTIAL [https://<resource-name>.cognitiveservices.azure.com/]
+-- WITH IDENTITY = 'HTTPEndpointHeaders', SECRET = '{"api-key":"<your-api-key>"}';
+
+-- Step 3: Register the External Embedding Model
+CREATE EXTERNAL MODEL my_external_model
 WITH (
-    LOCATION = 'https://my-ai-foundry.openai.azure.com/openai/deployments/text-embedding-3-small/embeddings?api-version=2024-06-01',
-    API_FORMAT = 'Azure OpenAI', MODEL_TYPE = EMBEDDINGS, MODEL = 'text-embedding-3-small',
-    CREDENTIAL = [https://my-ai-foundry.openai.azure.com/]
+    LOCATION   = 'https://<resource-name>.cognitiveservices.azure.com/openai/deployments/text-embedding-3-small/embeddings?api-version=2024-06-01',
+    API_FORMAT = 'Azure OpenAI',
+    MODEL_TYPE = EMBEDDINGS,
+    MODEL      = 'text-embedding-3-small',
+    CREDENTIAL = [https://<resource-name>.cognitiveservices.azure.com/],
+    PARAMETERS = '{"dimensions":1536}'
 );
+GO
 
--- Step 3: Add native VECTOR(1536) column and populate embeddings
-ALTER TABLE dbo.Products ADD Embedding VECTOR(1536) NULL;
-UPDATE dbo.Products SET Embedding = AI_GENERATE_EMBEDDINGS(Description USE MODEL EmbedModel);
+-- Step 4: Add native VECTOR(1536) column and generate embeddings with AI_GENERATE_EMBEDDINGS
+ALTER TABLE dbo.ProductReview ADD ReviewVector VECTOR(1536) NULL;
+
+UPDATE dbo.ProductReview
+SET ReviewVector = AI_GENERATE_EMBEDDINGS(ReviewTitle + ': ' + ReviewText USE MODEL my_external_model);
 ```
 
-### 2. Distance Metrics & Exact (ENN) vs. Approximate (ANN / DiskANN) Search
-* **[`VECTOR_DISTANCE('metric', v1, v2)`](https://learn.microsoft.com/en-us/sql/t-sql/functions/vector-distance-transact-sql?view=sql-server-ver17):** Smaller distance = more similar (`'cosine'` for text, `'euclidean'` for images/spatial, `'dot'` for normalized vectors).
-* **DiskANN Vector Index Limits:** Requires **at least 100 rows** before creation, blocks `TRUNCATE TABLE`, cannot be partitioned, and `VECTOR_SEARCH` cannot be used inside a view.
+### 2. Chunking & The 7 Embedding Maintenance Methods
+
+| Method | How It Works | Best For (Exam Keywords) |
+| :--- | :--- | :--- |
+| **Table Triggers** | Runs immediately on `INSERT`/`UPDATE`. | Instant updates on low-write tables *(adds latency to writes)*. |
+| **Change Tracking** | Tracks changed PKs; batch job refreshes them via `CHANGETABLE`. | Balanced latency + performance for scheduled batch updates. |
+| **Change Data Capture (CDC)** | Captures before-and-after values asynchronously. | High-volume workloads needing to know which exact text column changed. |
+| **Azure Functions SQL Trigger** | Reacts to Change Tracking outside SQL. | Offloading AI work from SQL with independent serverless scaling. |
+| **Azure Logic Apps** | Low-code workflow polling/coordinating updates. | Low-code orchestration across multiple Azure services. |
+| **Change Event Streaming (CES)** | Streams DML changes to Azure Event Hubs in near real time. | Zero-impact decoupling with multiple downstream consumers. |
+| **Microsoft Foundry** | Centralizes model hosting, selection, and evaluation. | Managing/swapping models while another process handles DB change detection. |
+
+### 3. Vector Data Type, Distance Metrics, Helper Functions & ENN vs. ANN
+
+* **`VECTOR(n)`:** Stores an array of 32-bit floats in binary format (exposed as JSON). `VECTOR(1536)` uses ~**6,148 bytes** per row (`1536 × 4 bytes + 4-byte header`).
+* **3 Distance Metrics (Smaller = More Similar):**
+  * `'cosine'`: Measures angle (`0` = identical, `2` = opposite). Best default for text.
+  * `'euclidean'`: Straight-line distance (`0` to `∞`). Considers magnitude + direction.
+  * `'dot'`: Returns **negative dot product** so smaller values still indicate closer matches.
+* **Vector Helper Functions:**
+  * **[`VECTORPROPERTY(vec, 'Dimensions' | 'BaseType')`](https://learn.microsoft.com/en-us/sql/t-sql/functions/vectorproperty-transact-sql?view=sql-server-ver17):** Inspects vector metadata (great for debugging dimension mismatches).
+  * **`VECTOR_NORMALIZE(vec, 'norm2' | 'norm1' | 'norminf')`:** Scales a vector to unit length (`1.0`).
+  * **`VECTOR_NORM(vec, 'norm2')`:** Returns a vector's magnitude (e.g., `'[3, 4, 0]'` → `5.0`).
+* **`VECTOR_DISTANCE` (Exact / ENN) vs. `VECTOR_SEARCH` (Approximate / ANN):**
+  * **[`VECTOR_DISTANCE`](https://learn.microsoft.com/en-us/sql/t-sql/functions/vector-distance-transact-sql?view=sql-server-ver17) (ENN):** Compares against **every row** (100% accurate). Best for tables under **50,000 rows** or heavily filtered subsets.
+  * **[`VECTOR_SEARCH`](https://learn.microsoft.com/en-us/sql/t-sql/functions/vector-search-transact-sql?view=sql-server-ver17) (ANN with DiskANN):** Uses a DiskANN graph index for millisecond speed over hundreds of thousands or millions of rows. *(Falls back to exact search with a warning if no matching index exists).*
+* **DiskANN Index Requirements:** Requires a **single-column integer clustered primary key**, at least 100 rows, cannot be partitioned, and requires **`ALLOW_STALE_VECTOR_INDEX = ON`** to keep the table writable (otherwise the table becomes read-only while the index exists).
 
 ```sql
--- Step 1: Embed user search question once
-DECLARE @q VECTOR(1536) = AI_GENERATE_EMBEDDINGS(N'quiet kitchen dishwasher' USE MODEL EmbedModel);
+-- Step 1: Validate vector metadata and preview stored embedding
+SELECT TOP (1)
+    r.ReviewID,
+    VECTORPROPERTY(r.ReviewVector, 'Dimensions') AS Dims,      -- Returns 1536
+    VECTORPROPERTY(r.ReviewVector, 'BaseType') AS BaseType,    -- Returns 'float'
+    DATALENGTH(r.ReviewVector) AS SizeInBytes,                 -- ~6148 bytes
+    LEFT(CAST(r.ReviewVector AS NVARCHAR(MAX)), 100) AS Preview
+FROM dbo.ProductReview AS r
+WHERE r.ReviewVector IS NOT NULL;
 
--- OPTION A: Exact Nearest Neighbor (ENN - 100% recall, scans all filtered rows)
-SELECT TOP (10) ProductID, ProductName, VECTOR_DISTANCE('cosine', @q, Embedding) AS Distance
-FROM dbo.Products WHERE Category = 'Appliances' ORDER BY Distance ASC;
+-- Step 2: Enable DiskANN vector index while keeping the table writable
+ALTER DATABASE SCOPED CONFIGURATION SET PREVIEW_FEATURES = ON;
+ALTER DATABASE SCOPED CONFIGURATION SET ALLOW_STALE_VECTOR_INDEX = ON;
 
--- OPTION B: Approximate Nearest Neighbor (ANN - Millisecond speed with DiskANN)
-CREATE VECTOR INDEX vix_Products_Embedding ON dbo.Products(Embedding)
-WITH (METRIC = 'cosine', TYPE = 'DiskANN');
+CREATE VECTOR INDEX IX_Review_ReviewVector
+ON dbo.ProductReview(ReviewVector)
+WITH (METRIC = 'cosine', TYPE = 'DISKANN');
 
--- Use TOP (10) WITH APPROXIMATE (do NOT combine with deprecated TOP_N)
-SELECT TOP (10) WITH APPROXIMATE p.ProductID, p.ProductName, s.distance
-FROM VECTOR_SEARCH(TABLE = dbo.Products AS p, COLUMN = Embedding, SIMILAR_TO = @q, METRIC = 'cosine') AS s
-WHERE p.InStock = 1
-ORDER BY s.distance ASC;
+-- Step 3: Embed search question once and run ANN search with Iterative Filtering
+DECLARE @searchVector VECTOR(1536) = AI_GENERATE_EMBEDDINGS(N'warm gloves for winter' USE MODEL my_external_model);
+
+SELECT TOP (10) WITH APPROXIMATE r.ReviewID, r.ReviewTitle, vs.distance
+FROM VECTOR_SEARCH(
+    TABLE = dbo.ProductReview AS r, COLUMN = ReviewVector,
+    SIMILAR_TO = @searchVector, METRIC = 'cosine'
+) AS vs
+WHERE r.Rating >= 4
+ORDER BY vs.distance ASC;
 ```
 
-### 3. Iterative Filtering & Hybrid Search (RRF)
-**Iterative Filtering** applies `WHERE` filters *during* DiskANN traversal so `TOP (N)` results aren't starved. **Hybrid Search (RRF)** combines Vector Search (meaning) + Full-Text Search (exact SKUs) using `1.0 / (60 + rank)`:
+### 4. Full-Text Search Setup (`CONTAINS` vs. `FREETEXT`)
+
+* **`CONTAINS` / `CONTAINSTABLE`:** Precise control—supports **Term** (`'aluminum'`), **Phrase** (`'"mountain bike"'`), **Prefix** (`'"light*"'`), **Inflectional** (`'FORMSOF(INFLECTIONAL, "ride")'`), and **Proximity** (`'NEAR((mountain, bike))'`).
+* **`FREETEXT` / `FREETEXTTABLE`:** Meaning-based keyword search—automatically handles inflections (`warm` → `warmth`, `warming`) and drops stopwords (`for`, `the`).
 
 ```sql
-DECLARE @text NVARCHAR(200) = N'waterproof hiking boots SKU-9942';
-DECLARE @q VECTOR(1536) = AI_GENERATE_EMBEDDINGS(@text USE MODEL EmbedModel);
+-- Step 1: Create Full-Text Catalog and Full-Text Index (KEY INDEX = table's Primary Key)
+CREATE FULLTEXT CATALOG ProductReviewCatalog AS DEFAULT;
 
-WITH VectorResults AS (
-    -- Step 1: Rank top 20 semantic matches
-    SELECT TOP (20) WITH APPROXIMATE p.ProductID, ROW_NUMBER() OVER (ORDER BY s.distance ASC) AS VectorRank
-    FROM VECTOR_SEARCH(TABLE = dbo.Products AS p, COLUMN = Embedding, SIMILAR_TO = @q, METRIC = 'cosine') AS s
-),
-KeywordResults AS (
-    -- Step 2: Rank top 20 keyword matches
-    SELECT TOP (20) ft.[KEY] AS ProductID, ROW_NUMBER() OVER (ORDER BY ft.[RANK] DESC) AS KeywordRank
-    FROM FREETEXTTABLE(dbo.Products, Description, @text) AS ft
+CREATE FULLTEXT INDEX ON dbo.ProductReview (
+    ReviewTitle LANGUAGE 1033, -- 1033 = English (enables inflectional matching)
+    ReviewText  LANGUAGE 1033
 )
--- Step 3: Fuse both lists using Reciprocal Rank Fusion (RRF)
-SELECT TOP (10)
-    COALESCE(v.ProductID, k.ProductID) AS ProductID,
-    COALESCE(1.0 / (60 + v.VectorRank), 0.0) + COALESCE(1.0 / (60 + k.KeywordRank), 0.0) AS RRF_Score
-FROM VectorResults AS v
-FULL OUTER JOIN KeywordResults AS k ON v.ProductID = k.ProductID
-ORDER BY RRF_Score DESC;
+KEY INDEX PK_ProductReview
+ON ProductReviewCatalog
+WITH (CHANGE_TRACKING AUTO);
+
+-- Step 2: Verify index is populated (PopulateStatus = 0 means ready; HasActiveIndex = 1)
+SELECT
+    OBJECTPROPERTY(OBJECT_ID('dbo.ProductReview'), 'TableFullTextPopulateStatus') AS PopulateStatus,
+    OBJECTPROPERTY(OBJECT_ID('dbo.ProductReview'), 'TableHasActiveFulltextIndex') AS HasActiveIndex;
+
+-- Step 3: Ranked proximity search using CONTAINSTABLE (Always join [KEY] to the table's Primary Key!)
+SELECT p.ProductID, p.Name, ft.[RANK]
+FROM Production.Product AS p
+INNER JOIN CONTAINSTABLE(Production.Product, Name, 'NEAR((mountain, bike))') AS ft
+    ON p.ProductID = ft.[KEY]
+ORDER BY ft.[RANK] DESC;
 ```
 
-### 4. Keeping Embeddings Fresh
-1. **Change Tracking + Scheduled Job (Best for batch)** via `CHANGETABLE`.
-2. **[Azure Functions SQL Trigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-azure-sql-trigger) (Best for serverless event-driven)**.
-3. **Trigger (`AFTER INSERT, UPDATE`):** Slows down writes—avoid unless instant vectors are mandatory and writes are rare.
+### 5. Hybrid Search (RRF) & Search Quality Metrics
+
+* **Reciprocal Rank Fusion (RRF):** Combines Full-Text BM25 ranks + Vector Search ranks without worrying about different score scales: `RRF_score = 1.0 / (k + keyword_rank) + 1.0 / (k + vector_rank)` (standard `k = 60`).
+  * *Example:* Rank #1 in Full-Text (`1/61 = 0.0164`) + Rank #3 in Vector (`1/63 = 0.0159`) = **`0.0323`** (ranks higher than a match in only one list).
+* **3 Search Quality Metrics:**
+  * **Precision:** % of returned results that are relevant (low noise).
+  * **Recall:** % of all relevant documents in the database that were found (few misses).
+  * **Mean Reciprocal Rank (MRR):** How high the first relevant result appears at the top of the list.
+
+```sql
+DECLARE @searchText NVARCHAR(1000) = N'durable tires that resist punctures on rough terrain';
+DECLARE @searchVector VECTOR(1536) = AI_GENERATE_EMBEDDINGS(@searchText USE MODEL my_external_model);
+DECLARE @topN INT = 50, @rrfK INT = 60;
+
+WITH keyword_search AS (
+    -- Step 1: Top 50 Full-Text keyword matches ranked by BM25 score
+    SELECT TOP (@topN) r.ReviewID, RANK() OVER (ORDER BY ft.[RANK] DESC) AS keyword_rank
+    FROM dbo.ProductReview AS r
+    INNER JOIN FREETEXTTABLE(dbo.ProductReview, (ReviewTitle, ReviewText), @searchText) AS ft
+        ON r.ReviewID = ft.[KEY]
+),
+vector_search AS (
+    -- Step 2: Top 50 Vector semantic matches using DiskANN index
+    SELECT TOP (@topN) WITH APPROXIMATE r.ReviewID, RANK() OVER (ORDER BY vs.distance ASC) AS vector_rank
+    FROM VECTOR_SEARCH(
+        TABLE = dbo.ProductReview AS r, COLUMN = ReviewVector,
+        SIMILAR_TO = @searchVector, METRIC = 'cosine'
+    ) AS vs
+),
+combined AS (
+    -- Step 3: Fuse both ranked lists using RRF (k = 60)
+    SELECT
+        COALESCE(ks.ReviewID, vs.ReviewID) AS ReviewID,
+        ks.keyword_rank, vs.vector_rank,
+        COALESCE(1.0 / (@rrfK + ks.keyword_rank), 0.0) +
+        COALESCE(1.0 / (@rrfK + vs.vector_rank), 0.0) AS rrf_score
+    FROM keyword_search AS ks
+    FULL OUTER JOIN vector_search AS vs ON ks.ReviewID = vs.ReviewID
+)
+-- Step 4: Return top 10 fused results with product details
+SELECT TOP (10) p.Name AS ProductName, r.ReviewTitle, r.Rating, c.keyword_rank, c.vector_rank, c.rrf_score
+FROM combined AS c
+INNER JOIN dbo.ProductReview AS r ON c.ReviewID = r.ReviewID
+INNER JOIN SalesLT.Product AS p ON r.ProductID = p.ProductID
+ORDER BY c.rrf_score DESC;
+```
 
 ---
 
 ## Part 4: RAG & External REST Endpoints (Domain 3: 25–30%)
 
 ### 1. Chunking with [`AI_GENERATE_CHUNKS`](https://learn.microsoft.com/en-us/sql/t-sql/functions/ai-generate-chunks-transact-sql?view=sql-server-ver17)
+
 `CHUNK_SIZE` = characters per chunk; `OVERLAP` = percentage from **`0` to `50`**.
 
 ```sql
 -- Step 1: Split long documents into overlapping chunks and embed each chunk in one statement
 INSERT INTO dbo.DocChunks (DocID, ChunkText, Embedding)
-SELECT d.DocID, c.chunk, AI_GENERATE_EMBEDDINGS(c.chunk USE MODEL EmbedModel)
+SELECT d.DocID, c.chunk, AI_GENERATE_EMBEDDINGS(c.chunk USE MODEL my_external_model)
 FROM dbo.Documents AS d
 CROSS APPLY AI_GENERATE_CHUNKS(SOURCE = d.BodyText, CHUNK_TYPE = FIXED, CHUNK_SIZE = 500, OVERLAP = 10) AS c;
 ```
 
 ### 2. Calling LLMs with [`sp_invoke_external_rest_endpoint`](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql?view=sql-server-ver17)
+
 * **SQL Server 2025 Prerequisite:** `EXEC sp_configure 'external rest endpoint enabled', 1; RECONFIGURE;` (on by default in Azure SQL DB).
 * **Permission:** `EXECUTE ANY EXTERNAL ENDPOINT`.
 * **Return Value:** `0` = Success (`2xx`); `429` = Throttled; `401`/`403` = Unauthorized.
 
 ```sql
 DECLARE @question NVARCHAR(500) = N'Which pedals fit the Mountain-500 bike?';
-DECLARE @q VECTOR(1536) = AI_GENERATE_EMBEDDINGS(@question USE MODEL EmbedModel);
+DECLARE @q VECTOR(1536) = AI_GENERATE_EMBEDDINGS(@question USE MODEL my_external_model);
 
 -- Step 1: Retrieve top 5 relevant chunks as JSON
 DECLARE @context NVARCHAR(MAX) = (
@@ -868,21 +1211,171 @@ ELSE
 
 ---
 
-## Part 5: Data API Builder (DAB) & SQL MCP Server (Domain 2: 35–40%)
+## Part 5: Data API Builder (DAB), Azure Hosting & SQL MCP Server (Domain 2: 35–40%)
 
-* **[Data API Builder (`dab-config.json`)](https://learn.microsoft.com/en-us/azure/data-api-builder/):** Exposes **REST** (`/api` with `$select`, `$filter`, `$orderby`, `$first`/`$after`), **GraphQL** (`/graphql` for fetching related tables in 1 call), and **SQL MCP Server** (`/mcp`).
-  * **Row-Level Database Policies:** Restrict rows per role directly in `dab-config.json` (e.g., `"policy": { "database": "@item.IsPublic eq true" }` for `anonymous`).
-  * **Views:** Always require `--source.key-fields`.
-  * **[Caching](https://learn.microsoft.com/en-us/azure/data-api-builder/feature-availability#caching):** Enable L1/L2 caching (`"cache": { "enabled": true, "ttl-seconds": 60 }`), host on **[Azure Container Apps](https://learn.microsoft.com/en-us/azure/data-api-builder/deployment/azure-container-apps)**, and monitor with **Application Insights**.
-* **SQL MCP Server:** Exposes 6 safe tools (`describe_entities`, `read_records`, `create_record`, `update_record`, `delete_record`, `execute_entity`) with **no DDL / raw SQL**. Enforce `azure-identity` auth, restrict `allowedOperations` (omit `delete`), block sensitive tables (`deniedTables`), and cap `maxRowsReturned`.
+### 1. Configuration Anatomy & Multi-Environment Setup
+
+**[Data API Builder (DAB)](https://learn.microsoft.com/en-us/azure/data-api-builder/)** reads one JSON file (`dab-config.json`) to auto-generate **REST** (`/api`), **GraphQL** (`/graphql`), and **MCP** (`/mcp`) endpoints.
+
+* **4 Top-Level Sections:**
+  * `$schema`: Enables JSON schema validation and IntelliSense.
+  * `data-source`: Database type (`mssql`), connection string (`@env('DATABASE_CONNECTION_STRING')`), and `"options": { "set-session-context": true }` (passes user claims into SQL's `SESSION_CONTEXT()` for **Row-Level Security** and auditing).
+  * `runtime`: Controls `/api`, `/graphql` (`allow-introspection`, `depth-limit`, `multiple-mutations`), CORS (`origins`), authentication (`StaticWebApps`, `EntraID`), and global caching.
+  * `entities`: Lists exposed `table`, `view`, or `stored-procedure` objects, plus permissions, per-entity caching, and relationships.
+* **Multi-Environment Overrides:** Keep shared settings in `dab-config.json` and put overrides in `dab-config.development.json`, `dab-config.staging.json`, and `dab-config.production.json`. Start with `dab start --config dab-config.production.json` (or set `ENV DAB_ENVIRONMENT=production` in Docker).
+
+```json
+{
+  "$schema": "https://github.com/Azure/data-api-builder/releases/download/v1.1.7/dab.draft.schema.json",
+  "data-source": {
+    "database-type": "mssql",
+    "connection-string": "@env('DATABASE_CONNECTION_STRING')",
+    "options": {
+      "set-session-context": true
+    }
+  },
+  "runtime": {
+    "rest": { "enabled": true, "path": "/api" },
+    "graphql": {
+      "enabled": true,
+      "path": "/graphql",
+      "allow-introspection": true,
+      "depth-limit": 8,
+      "multiple-mutations": { "create": { "enabled": true } }
+    },
+    "host": {
+      "cors": { "origins": ["http://localhost:3000"], "allow-credentials": false },
+      "authentication": { "provider": "StaticWebApps" }
+    }
+  },
+  "entities": {}
+}
+```
+
+### 2. Entities: Caching, REST, Stored Procedures & GraphQL Relationships
+
+* **Entity Types:** `table`, `view` (always requires `--source.key-fields`), or `stored-procedure` (`"actions": ["execute"]`; set GraphQL `"operation": "query"` for reads or `"mutation"` for writes).
+* **Caching:** Configure globally in `runtime` or per-entity as a sibling of `rest`/`graphql` (`"cache": { "enabled": true, "ttl-seconds": 60 }`).
+* **Row-Level Database Policies:** Restrict rows per role directly in `dab-config.json` (e.g., `"policy": { "database": "@item.IsPublic eq true" }`).
+
+```json
+"entities": {
+  "Product": {
+    "source": { "object": "dbo.Products", "type": "table" },
+    "rest": {
+      "enabled": true,
+      "path": "/products",
+      "methods": { "get": true, "post": true, "put": false, "patch": true, "delete": true }
+    },
+    "graphql": { "enabled": true },
+    "cache": { "enabled": true, "ttl-seconds": 60 },
+    "permissions": [{ "role": "anonymous", "actions": ["read"] }]
+  },
+  "GetProductsByPriceRange": {
+    "source": {
+      "object": "dbo.GetProductsByPriceRange",
+      "type": "stored-procedure",
+      "parameters": { "MinPrice": "minPrice", "MaxPrice": "maxPrice" }
+    },
+    "rest": { "enabled": true, "path": "/products/by-price-range", "methods": { "get": true, "post": true } },
+    "graphql": { "enabled": true, "operation": "query" },
+    "permissions": [{ "role": "authenticated", "actions": ["execute"] }]
+  },
+  "Order": {
+    "source": { "object": "dbo.Orders", "type": "table" },
+    "relationships": {
+      "customer": { "cardinality": "one", "target.entity": "Customer", "source.fields": ["CustomerID"], "target.fields": ["CustomerID"] },
+      "orderDetails": { "cardinality": "many", "target.entity": "OrderDetail", "source.fields": ["OrderID"], "target.fields": ["OrderID"] }
+    },
+    "permissions": [{ "role": "authenticated", "actions": ["read"] }]
+  }
+}
+```
+
+```http
+### Step 1: REST Cursor Pagination ($first and $after)
+GET /api/products?$first=10
+GET /api/products?$first=10&$after=eyJQcm9kdWN0SUQiOjEwfQ==
+
+### Step 2: REST Filtering (gt, gte, lt, lte, eq, neq, contains, startsWith, endsWith)
+GET /api/products?$filter=price gt 100 and stockQuantity gt 0
+
+### Step 3: Calling a Stored Procedure via REST POST
+POST /api/products/by-price-range
+Content-Type: application/json
+
+{ "minPrice": 10, "maxPrice": 50 }
+```
+
+```graphql
+# Fetch Orders + Customer + OrderDetails + Product in ONE single GraphQL request
+query {
+  orders(first: 10) {            # Step 1: Grab top 10 orders
+    items {
+      orderDate
+      customer {                 # Step 2: Follow 1-to-1 relationship to Customer
+        companyName
+        contactName
+      }
+      orderDetails {             # Step 3: Follow 1-to-many relationship to OrderDetails
+        items {
+          quantity
+          product {              # Step 4: Follow 1-to-1 relationship to Product
+            productName
+            unitPrice
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### 3. Packaging, Hosting & Monitoring DAB on Azure
+
+| Azure Hosting Option | Best For (Exam Keywords) | Key Deployment Detail |
+| :--- | :--- | :--- |
+| **[Azure Container Apps](https://learn.microsoft.com/en-us/azure/data-api-builder/deployment/azure-container-apps)** | **Serverless scale-to-zero** when idle; auto-scales on traffic. | Package `dab-config.json` into official DAB container, expose port `5000`, pass connection string via `--secrets` and `secretref:`. |
+| **Azure App Service** | Mature platform with deployment slots & custom domains. | Pull secrets cleanly via **Key Vault references** (`@Microsoft.KeyVault(SecretUri=...)`). |
+| **Azure Static Web Apps** | Simplest setup alongside a static frontend. | Built-in **database connections** using `staticwebapps.database.config.json`; auto-exposes `/data-api/` and `/.auth/`. |
+
+```dockerfile
+# Multi-environment Dockerfile for Data API Builder
+FROM mcr.microsoft.com/azure-databases/data-api-builder:latest
+ARG ENVIRONMENT=production
+COPY dab-config.json /App/dab-config.json
+COPY dab-config.${ENVIRONMENT}.json /App/dab-config.${ENVIRONMENT}.json
+ENV DAB_ENVIRONMENT=${ENVIRONMENT}
+ENV ASPNETCORE_URLS="http://+:5000"
+EXPOSE 5000
+```
 
 ```bash
-# Step 1: Initialize config; Step 2: Expose table & view with role permissions; Step 3: Start server
-dab init --database-type mssql --connection-string "@env('SQL_CONNECTION_STRING')" --host-mode Production
-dab add Order --source dbo.Orders --permissions "anonymous:read" --permissions "agent-role:read,update"
-dab add SalesSummary --source dbo.vw_SalesSummary --source.type "view" --source.key-fields "CategoryID" --permissions "authenticated:read"
-dab start
+# OPTION A: Deploy to Azure Container Apps (Serverless scale-to-zero)
+az containerapp create \
+  --name dab-api --resource-group myResourceGroup --environment myContainerAppEnv \
+  --image myregistry.azurecr.io/dab-api:v1 --target-port 5000 --ingress external \
+  --secrets database-conn="<connection-string>" \
+  --env-vars DATABASE_CONNECTION_STRING=secretref:database-conn
+
+# OPTION B: Deploy to Azure App Service with Key Vault secret reference
+az webapp create --name dab-api --resource-group myResourceGroup --plan myAppServicePlan \
+  --deployment-container-image-name mcr.microsoft.com/azure-databases/data-api-builder:latest
+az webapp config appsettings set --name dab-api --resource-group myResourceGroup \
+  --settings DATABASE_CONNECTION_STRING="@Microsoft.KeyVault(SecretUri=https://myvault.vault.azure.net/secrets/db-connection)"
+
+# OPTION C: Link Azure Static Web Apps Database Connection
+az staticwebapp dbconnection create --name myStaticWebApp --resource-group myResourceGroup \
+  --db-type mssql --db-resource-id /subscriptions/.../servers/myserver/databases/mydb
 ```
+
+* **CI/CD for DAB (`.github/workflows/deploy-dab.yml`):** Trigger on `paths: ['dab-config*.json', 'Dockerfile']` → `azure/docker-login@v1` → build & push to Azure Container Registry → `azure/container-apps-deploy-action@v1`.
+* **Monitoring:** Set `APPLICATIONINSIGHTS_CONNECTION_STRING` for automatic request/SQL dependency traces; link Container Apps environment to **Log Analytics** (`az containerapp env update --logs-workspace-id <id>`); create metric alerts (`az monitor metrics alert create --condition "avg requests/failed > 5"`).
+
+### 4. SQL MCP Server (AI Agents)
+
+Exposes 6 safe structured tools (`describe_entities`, `read_records`, `create_record`, `update_record`, `delete_record`, `execute_entity`) at `/mcp` with **no DDL / raw SQL**.
+* Enforce `azure-identity` auth, restrict `allowedOperations` (omit `delete` from the agent's role permissions in `dab-config.json`), block sensitive tables (`deniedTables`), and cap `maxRowsReturned`.
 
 ---
 
@@ -890,7 +1383,9 @@ dab start
 
 | Exam Scenario | Pick This Answer |
 | :--- | :--- |
-| Auto-pause compute when idle and pay only for storage | **Azure SQL Database (Serverless)** |
+| Auto-pause compute when idle and pay only for storage | **Azure SQL Database (General Purpose Serverless)** |
+| Need I/O latency under 2 ms + free read-only reporting replica | **Azure SQL Database (Business Critical)** |
+| Database exceeds 4 TB (up to 128 TB) with named read replicas | **Azure SQL Database (Hyperscale)** |
 | Need SQL Server Agent, Database Mail, or 3-part cross-DB queries in PaaS | **Azure SQL Managed Instance** |
 | Zero-ETL mirroring of operational SQL tables into OneLake Delta Parquet | **SQL Database in Microsoft Fabric** |
 | Query past prices as of any point in time | **Temporal Table** (`SYSTEM_VERSIONING = ON` + `FOR SYSTEM_TIME AS OF`) |
@@ -900,11 +1395,20 @@ dab start
 | Hide credit card/salary from support staff, let Finance see all | **Dynamic Data Masking** + `GRANT UNMASK` |
 | Ensure each tenant or manager only sees their own rows | **Row-Level Security** (`SECURITY POLICY` + Inline TVF) |
 | Private `10.x.x.x` VNet access to Azure SQL with no public IPs | **Azure Private Endpoint** |
-| Query got slower after a deploy; fix with no code change | **Query Store** (`sp_query_store_force_plan`) |
-| Find changed primary keys only to re-embed vectors in batches | **Change Tracking** (`CHANGETABLE`) |
+| Query got slower after a deploy; fix with no code change | **Query Store** (`sp_query_store_force_plan` / `sp_query_store_set_hints`) |
+| Spot Key Lookups, stale stats, or Table Scans on one query | **Actual Execution Plan** (`SET STATISTICS XML ON`) |
+| Find active head blocker or deadlock victim (Error 1205) | **`sys.dm_exec_requests`** / **`database_xml_deadlock_report`** |
+| Preview T-SQL deploy script or flag `TableDataMotion` before prod | **`SqlPackage` `/Action:Script`** & **`/Action:DeployReport`** |
+| Passwordless GitHub Actions deploy to Azure SQL | **OIDC (`azure/login@v2` + `id-token: write`)** + **`azure/sql-action`** |
+| Ensure DB team reviews every `.sql` PR in GitHub | **`.github/CODEOWNERS`** + **Branch Protection / Build Validation** |
+| Pass DAB user claims to SQL `SESSION_CONTEXT()` for RLS | **`"set-session-context": true`** under `data-source.options` |
+| Host Data API Builder with serverless scale-to-zero | **Azure Container Apps** |
+| React to SQL row changes in serverless microservices (no history needed) | **Change Tracking + Azure Functions `[SqlTrigger]`** |
 | Capture both old and new values for ETL/audit | **Change Data Capture (CDC)** |
-| Stream row changes as real-time JSON to Azure Event Hubs | **Change Event Streaming (CES)** |
-| Semantic search over millions of rows in milliseconds | **`CREATE VECTOR INDEX` (`TYPE = 'DiskANN'`)** + **`VECTOR_SEARCH`** |
-| Combine semantic meaning + exact SKU/keyword search | **Hybrid Search** (`VECTOR_SEARCH` + `FREETEXTTABLE` + RRF) |
+| Stream row changes with sub-second latency to Azure Event Hubs | **Change Event Streaming (CES)** (`sp_create_event_stream_group`) |
+| Debug vector dimension mismatch or inspect vector base type | **`VECTORPROPERTY(vec, 'Dimensions' | 'BaseType')`** |
+| Keep a table writable after creating a DiskANN vector index | **`ALTER DATABASE SCOPED CONFIGURATION SET ALLOW_STALE_VECTOR_INDEX = ON`** |
+| Exact semantic search on under 50k rows vs. fast ANN on millions | **`VECTOR_DISTANCE` (ENN)** vs. **`CREATE VECTOR INDEX (DiskANN)` + `VECTOR_SEARCH` (ANN)** |
+| Combine semantic meaning + exact SKU/keyword search | **Hybrid Search** (`VECTOR_SEARCH` + `FREETEXTTABLE` + **RRF** `1/(60+rank)`) |
 | Fetch an order, line items, and customer in one API call | **GraphQL relationships** in Data API builder |
 | Let an AI agent read/update SQL safely without DDL | **SQL MCP Server** (`/mcp` in Data API builder) |
