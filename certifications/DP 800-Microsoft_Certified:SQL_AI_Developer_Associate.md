@@ -1,6 +1,6 @@
-# DP-800 Complete Exam-Ready Study Notes (Unified & Reviewed Edition)
+# DP-800 Complete Exam-Ready Study Notes (Full Uncompressed Edition)
 
-This unified guide covers **Part 0 (Beginner-to-Pro T-SQL & Stored Procedures)**, **Domains 1–3**, and the **Exam-Day Rapid Cheat Sheet** for **Exam DP-800: Developing AI-Enabled Database Solutions** (Microsoft Certified: SQL AI Developer Associate). Everything is written in plain English with **step-by-step execution comments inside every SQL query** and **Exam Trap** callouts.
+This comprehensive guide covers **Part 0 (Beginner-to-Pro T-SQL & Stored Procedures)**, **Domains 1–3** (aligned with the official Microsoft DP-800 Study Guide), and the **Exam-Day Rapid Cheat Sheet** for **Exam DP-800: Developing AI-Enabled Database Solutions** (Microsoft Certified: SQL AI Developer Associate). Everything is written in plain English with **step-by-step execution comments inside every SQL query** and **Exam Trap** callouts.
 
 * **Domain 1:** Design and Develop Database Solutions (**35–40%**)
 * **Domain 2:** Secure, Optimize, and Deploy Database Solutions (**35–40%**)
@@ -337,10 +337,52 @@ WHERE MATCH(SHORTEST_PATH(p1(-(f)->p2)+))
 
 ---
 
-### 1.3 Keys, Sequences, Indexes & Table Partitioning
+### 1.3 Table Constraints, Sequences, Indexes & Table Partitioning
 
+#### A. Table Constraints (Clear Definitions & Exam Rules)
+Constraints are **rules enforced directly by the SQL Server engine** so bad or inconsistent data can never enter your tables—no matter which app, API, or AI agent writes to the database.
+
+| Constraint | Plain-English Definition | Key Exam Rules & Traps |
+| :--- | :--- | :--- |
+| **`PRIMARY KEY` (PK)** | Uniquely identifies every row in a table (like a passport number). | Only **one** PK per table. **Never allows `NULL`s**. Automatically creates a **Clustered Index** (unless one already exists). |
+| **`FOREIGN KEY` (FK)** | Enforces **referential integrity** by ensuring a value in a child table (e.g., `Orders.CustomerID`) matches an existing PK or `UNIQUE` key in a parent table (`Customers.CustomerID`). | **Exam Trap:** SQL Server does **NOT** automatically create an index on FK columns—always add a nonclustered index manually for fast joins. Supports cascading actions: `ON DELETE NO ACTION` (default—blocks delete), `ON DELETE CASCADE` (deletes child rows), `ON DELETE SET NULL` (sets child FK to `NULL`), and `ON DELETE SET DEFAULT`. |
+| **`UNIQUE`** | Guarantees no two rows have the same value in a column (e.g., `Email` or `SKU`). | Unlike `PRIMARY KEY`, you can have **multiple** `UNIQUE` constraints per table, and in SQL Server a `UNIQUE` constraint allows **at most one `NULL`** value. Automatically creates a **Nonclustered Index**. |
+| **`CHECK`** | Validates that column values meet a custom boolean rule (e.g., `Price > 0` or `Rating BETWEEN 1 AND 5`). | Rejects `INSERT`/`UPDATE` if the condition evaluates to `FALSE`. **Exam Trap:** `NULL` evaluates to `UNKNOWN` (not `FALSE`), so `CHECK` allows `NULL` unless you also add `NOT NULL`. |
+| **`DEFAULT`** | Automatically inserts a preset value when a column is omitted from an `INSERT` statement (e.g., `GETUTCDATE()` or `'Pending'`). | Does **not** trigger if the caller explicitly inserts `NULL`—it only fires when the column is left out of the `INSERT` list. |
+| **`NOT NULL`** | Requires every row to contain a real value (forbids missing/unknown values). | Always apply to key columns, timestamps, and required business fields so `NULL`s don't break math or `NOT IN` queries. |
+
+```sql
+-- Complete Example: All 6 Constraints Working Together
+CREATE TABLE dbo.CustomerOrders (
+    OrderID      INT IDENTITY(1,1) NOT NULL,
+    CustomerID   INT NOT NULL,
+    OrderCode    VARCHAR(20) NOT NULL,
+    OrderTotal   DECIMAL(10,2) NOT NULL,
+    OrderStatus  VARCHAR(20) NOT NULL CONSTRAINT DF_CustomerOrders_Status DEFAULT ('Pending'),
+    CreatedAt    DATETIME2   NOT NULL CONSTRAINT DF_CustomerOrders_Created DEFAULT (GETUTCDATE()),
+
+    -- Step 1: Primary Key (uniquely identifies each order, no NULLs)
+    CONSTRAINT PK_CustomerOrders PRIMARY KEY CLUSTERED (OrderID),
+
+    -- Step 2: Unique Constraint (no duplicate OrderCodes; auto-creates nonclustered index)
+    CONSTRAINT UQ_CustomerOrders_Code UNIQUE (OrderCode),
+
+    -- Step 3: Check Constraint (blocks negative totals and invalid statuses)
+    CONSTRAINT CK_CustomerOrders_Total  CHECK (OrderTotal >= 0.00),
+    CONSTRAINT CK_CustomerOrders_Status CHECK (OrderStatus IN ('Pending', 'Paid', 'Shipped', 'Cancelled')),
+
+    -- Step 4: Foreign Key (links to dbo.Customers; blocks deleting a customer who still has orders)
+    CONSTRAINT FK_CustomerOrders_Customer FOREIGN KEY (CustomerID)
+        REFERENCES dbo.Customers (CustomerID)
+        ON DELETE NO ACTION
+);
+
+-- Step 5: Manually index the Foreign Key column (SQL Server does NOT do this automatically!)
+CREATE NONCLUSTERED INDEX IX_CustomerOrders_CustomerID ON dbo.CustomerOrders (CustomerID);
+```
+
+#### B. `IDENTITY` vs. `SEQUENCE`, Indexes & Table Partitioning
 * **`IDENTITY` vs. `SEQUENCE`:** `IDENTITY` is tied to one table; `SEQUENCE` can be **shared across tables** and read before inserting via `NEXT VALUE FOR`.
-* **Foreign Key Trap:** SQL Server does **not** automatically index Foreign Key columns—create nonclustered indexes on them yourself.
 * **Index Types:** Clustered (1 per table), Nonclustered, **Covering (`INCLUDE`)** (eliminates Key Lookups), **Filtered (`WHERE`)**, and **Nonclustered Columnstore Index (NCCI)** (real-time analytics on OLTP tables).
 * **Table Partitioning:** Use **`RANGE RIGHT`** for dates (boundary date lands in the newer/right partition; 4 boundaries = 5 partitions). **Exam Trap:** The Primary Key (and every unique index) **must include the partitioning column**.
 
@@ -368,7 +410,7 @@ GROUP BY $PARTITION.PF_OrderDate(OrderDate);
 
 ---
 
-### 1.4 Programmability, Recursive CTEs, Native JSON, Regex & Copilot
+### 1.4 Programmability, Recursive CTEs, Native JSON & Regex/Fuzzy Search
 
 * **Views:** Hide joins or sensitive columns; add `WITH CHECK OPTION` to block writes violating the view's `WHERE` filter.
 * **Inline TVFs (iTVFs):** Parameterized views called per row with `CROSS APPLY`. Avoid scalar UDFs in `WHERE` on large tables unless inlined.
@@ -376,7 +418,6 @@ GROUP BY $PARTITION.PF_OrderDate(OrderDate);
 * **Recursive CTEs:** T-SQL does **not** use `WITH RECURSIVE`; combine Anchor + `UNION ALL` + Recursive member, and override default depth (100) with `OPTION (MAXRECURSION 50)`.
 * **Native `JSON` Type:** Auto-validates and stores binary JSON. Use `.modify()` for in-place updates, `JSON_VALUE()` for scalars, `JSON_QUERY()` for arrays/objects, `OPENJSON()` to shred arrays, `JSON_CONTAINS()` to filter arrays, and `JSON_OBJECT()` / `JSON_ARRAYAGG()` to build JSON.
 * **Regex & Fuzzy Matching:** Pick lightest first (`LIKE` → Full-Text → Regex → Fuzzy → Vector). Always narrow rows with an indexed filter before running `JARO_WINKLER_SIMILARITY` (`1.0` = exact) or `EDIT_DISTANCE` (`0` = exact).
-* **AI-Assisted Authoring:** GitHub Copilot in SSMS/VS Code uses **`.github/copilot-instructions.md`** (repo-wide rules), **`.github/prompts/*.prompt.md`** (reusable prompts), and **`.vscode/mcp.json`** (MCP config).
 
 ```sql
 -- Native JSON: Persisted Computed Column Index + In-Place .modify() + OPENJSON
@@ -398,6 +439,22 @@ FROM dbo.CustomerProfiles AS c
 CROSS APPLY OPENJSON(c.ProfileData, '$.interests') WITH (Tag NVARCHAR(50) '$') AS j
 WHERE JSON_CONTAINS(c.ProfileData, 'Running', '$.interests[*]') = 1;
 ```
+
+---
+
+### 1.5 Enabling & Securing AI-Assisted Tools (Copilot & MCP)
+
+#### A. How to Enable Each Copilot (Procedural Exam Questions)
+* **GitHub Copilot in SSMS (22+):** Open **Visual Studio Installer** → click **Modify** on SSMS → **Workloads** tab → select **AI Assistance** → install, then sign in via the Copilot badge in the top-right corner.
+* **GitHub Copilot in VS Code:** Open Extensions (`Ctrl+Shift+X`) → install the **GitHub Copilot** extension → sign in with an active Copilot subscription (Individual, Business, or Enterprise).
+* **Microsoft Copilot in Fabric:** Requires **three** prerequisites:
+  1. A **Fabric capacity (F2 or higher)** or Power BI Premium capacity (**P1 or higher**).
+  2. Copilot enabled at the **tenant level** by your Fabric administrator.
+  3. Appropriate permissions in your Fabric workspace.
+
+#### B. Repo Configuration & Security Impact
+* **Team Standards:** Store repo-wide T-SQL rules in **`.github/copilot-instructions.md`**, reusable task prompts in **`.github/prompts/*.prompt.md`**, and VS Code MCP endpoints in **`.vscode/mcp.json`**.
+* **Security Impact:** Prompts, open code files, and **database schema metadata** are sent to cloud-based LLMs. Never paste passwords, connection strings, or customer PII into prompts. Always review AI-generated T-SQL for **SQL injection** (`sp_executesql`) and unintended `DROP`/`DELETE` statements.
 
 ---
 
@@ -449,9 +506,11 @@ EXEC sp_set_session_context @key = N'TenantID', @value = 42;
 
 ---
 
-### 2.3 Service Tiers, Concurrency, Execution Plans & Query Store
+### 2.3 Service Tiers, Compatibility Level, Concurrency, Execution Plans & Query Store
 
 * **vCore Service Tiers:** **General Purpose** (default; supports **Serverless** auto-pause), **Business Critical** (**1–2 ms latency**, local SSDs, **1 free read-only replica**), **Hyperscale** (up to **128 TB**, named read replicas).
+* **Database Compatibility Level (`COMPATIBILITY_LEVEL = 170`):** Controls which T-SQL syntax and **Intelligent Query Processing (IQP)** features (like Parameter Sensitive Plan Optimization and Scalar UDF Inlining) are active.
+  * **Exam Trap:** After migrating an older database, new T-SQL/IQP features stay off until you raise the Compatibility Level. Always enable **Query Store** before upgrading it so you can force a previous plan if any query regresses.
 * **Concurrency & Locking:**
   * **RCSI** (default in Azure SQL & Fabric): Uses the **Persistent Version Store (PVS)** so **readers never block writers and writers never block readers**.
   * **`SNAPSHOT` Isolation:** Consistent transaction-start view; raises an update conflict error on write-write collisions.
@@ -464,22 +523,30 @@ EXEC sp_set_session_context @key = N'TenantID', @value = 42;
   * **Deadlocks (Error 1205):** Access tables in consistent order, keep transactions short, use RCSI, add app retry logic, and capture XML in Azure SQL via `sqlserver.database_xml_deadlock_report`.
 
 ```sql
--- Step 1: Find active head blocker right now
+-- Step 1: Check and upgrade Compatibility Level to unlock modern IQP & T-SQL features
+SELECT name, compatibility_level FROM sys.databases WHERE name = DB_NAME();
+ALTER DATABASE CURRENT SET COMPATIBILITY_LEVEL = 170;
+
+-- Step 2: Find active head blocker right now
 SELECT r.session_id AS BlockedID, r.blocking_session_id AS BlockerID, r.wait_type, t.text
 FROM sys.dm_exec_requests AS r
 CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
 WHERE r.blocking_session_id <> 0;
 
--- Step 2: Fix a regressed query in Query Store without touching application code
+-- Step 3: Fix a regressed query in Query Store without touching application code
 EXEC sp_query_store_force_plan @query_id = 42, @plan_id = 17;
 EXEC sp_query_store_set_hints  @query_id = 42, @query_hints = N'OPTION (RECOMPILE)';
 ```
 
 ---
 
-### 2.4 CI/CD with SQL Database Projects (`.sqlproj` & `.dacpac`)
+### 2.4 CI/CD with SQL Database Projects, Git Branching & `SqlPackage`
 
 * **SDK-Style (`Microsoft.Build.Sql`):** Cross-platform format; `dotnet build` validates T-SQL against target SQL version and builds a **`.dacpac`**.
+* **Git Branching, PRs & Conflict Resolution:**
+  * Developers work in short-lived **feature branches** (`feature/add-vector-col`) off `main` and open a **Pull Request (PR)** back to `main`.
+  * SDK-style projects automatically include `*.sql` files, **eliminating most `.sqlproj` XML merge conflicts** compared to legacy SSDT projects.
+  * If two developers edit the same `.sql` file, resolve the conflict locally in Git, run **`dotnet build`** to verify zero broken object references, and push the resolved commit.
 * **Pre/Post-Deploy Scripts:** Max **one** `PreDeploy` and **one** `PostDeploy` per project. Use SQLCMD `:r .\seed.sql` for child scripts and **idempotent `MERGE`** for reference data.
 * **Schema Drift & Verification:** Use `.scmp` Schema Compare files, `SqlPackage` (`/Action:Extract`, `/Action:Script`, `/Action:DeployReport` to spot `TableDataMotion`), and `DacpacVerify`.
 * **Passwordless CI/CD & Governance:** GitHub Actions uses **OIDC** (`permissions: id-token: write` + `azure/login@v2`) + **`azure/sql-action`** (auto-manages temporary firewall rules). Enforce PR reviews with **`.github/CODEOWNERS`** and run SSDT Unit Tests (`dotnet test` / `VSTest@2`) or **`tSQLt`** (`tSQLt.FakeTable`).
@@ -510,12 +577,17 @@ sqlpackage /Action:Publish \
 
 ---
 
-### 2.6 Data API Builder (DAB), Azure Hosting & SQL MCP Server
+### 2.6 Data API Builder (DAB), Securing Endpoints, Azure Hosting & SQL MCP Server
 
 * **Core Config (`dab-config.json`):** Auto-generates **REST (`/api`)**, **GraphQL (`/graphql`)**, and **MCP (`/mcp`)**. Set `"set-session-context": true` under `data-source.options` to flow claims into SQL's `SESSION_CONTEXT()` for **RLS**.
-* **Entities & Policies:** Views require `--source.key-fields`; stored procedures use `"actions": ["execute"]`. Hide sensitive columns with `"fields": { "exclude": ["InternalCost"] }` and enforce row policies with `"policy": { "database": "@item.TenantID eq @claims.tid" }`.
+* **Securing REST, GraphQL & MCP Endpoints:**
+  * **Disable GraphQL Introspection in Production:** Set `"allow-introspection": false` in `dab-config.production.json` so attackers cannot map your schema.
+  * **Lock Down CORS:** Replace `"origins": ["*"]` with your exact frontend domain (`["https://app.contoso.com"]`).
+  * **Field & Row Policies:** Hide sensitive columns with `"fields": { "exclude": ["InternalCost"] }` and enforce row policies with `"policy": { "database": "@item.TenantID eq @claims.tid" }`.
+  * **Least-Privilege Roles:** Never grant `anonymous` write/delete permissions. For **MCP (`/mcp`)**, assign the AI agent a dedicated role that omits `delete` and excludes sensitive tables/columns.
+* **Entities:** Views require `--source.key-fields`; stored procedures use `"actions": ["execute"]`.
 * **Azure Hosting:** **Azure Container Apps** (serverless scale-to-zero), **Azure App Service** (slots + Key Vault references), **Azure Static Web Apps** (built-in `/data-api/`).
-* **SQL MCP Server (`/mcp`):** Gives AI agents 6 safe structured tools (`describe_entities`, `read_records`, `create_record`, `update_record`, `delete_record`, `execute_entity`) with **no raw SQL or DDL**. Restrict `delete` via role permissions in `dab-config.json`.
+* **SQL MCP Server (`/mcp`):** Gives AI agents 6 safe structured tools (`describe_entities`, `read_records`, `create_record`, `update_record`, `delete_record`, `execute_entity`) with **no raw SQL or DDL**.
 
 ```bash
 # Core DAB CLI workflow
@@ -529,10 +601,13 @@ dab validate && dab start
 
 ## Domain 3: Implement AI Capabilities in Database Solutions (25–30%)
 
-### 3.1 Quotas, Credentials, External Models & Maintenance
+### 3.1 Quotas, Credentials, External Models, Column Selection & Maintenance
 
 * **Quotas:** Measured in **TPM** and **RPM** (exceeding returns HTTP **`429`**). Deployment types: **Standard / Global Standard** (pay-per-token), **PTU** (reserved low-latency), **Global Batch** (async 24h at ~50% lower cost).
 * **Standardized Credential:** Use the **URL prefix** as the credential name (`[https://myopenai.openai.azure.com]`) and lowercase `{"resourceid":"https://cognitiveservices.azure.com"}` so one Managed Identity credential works for **both** `CREATE EXTERNAL MODEL` and `sp_invoke_external_rest_endpoint`.
+* **Choosing Which Columns to Embed (Exam Objective):**
+  * **INCLUDE:** Descriptive text users search by (`ProductName`, `Category`, `Description`, `ReviewTitle`, `ReviewText`). Concatenate them with labels (e.g., `'Product: ' + Name + ' | Details: ' + Description`).
+  * **EXCLUDE:** Surrogate keys/GUIDs (`ProductID`), high-churn operational numbers (`StockQuantity`, `LastLoginDate`—filter these in `WHERE` instead), and sensitive PII (`SSN`, `Salary`).
 * **7 Embedding Maintenance Methods:** Triggers (low-write instant), Change Tracking (batch), CDC (column-level history), Azure Functions SQL Trigger (serverless offload), Logic Apps (low-code), CES (sub-second Event Hubs), and Microsoft Foundry (model lifecycle).
 
 ```sql
@@ -639,8 +714,11 @@ ORDER BY rrf_score DESC;
 
 ---
 
-### 3.4 End-to-End RAG in SQL (Chunking, Grounding & Semantic Caching)
+### 3.4 End-to-End RAG in SQL (Use Cases, Chunking, Grounding & Semantic Caching)
 
+* **When to Pick RAG vs. Standard SQL:**
+  * **Pick RAG:** Natural-language questions over unstructured/semi-structured text (reviews, tickets, manuals, policies) needing a **synthesized, grounded answer** from live database rows.
+  * **Do NOT pick RAG:** Exact math (`SUM(Sales)`), strict aggregations, or deterministic ID/SKU lookups—use standard T-SQL or Full-Text Search.
 * **Chunking (`AI_GENERATE_CHUNKS`):** Splits long text (`CHUNK_SIZE` in chars, `OVERLAP` from **`0` to `50`%**).
 * **Formatting Context (`FOR JSON PATH`):** Use `WITHOUT_ARRAY_WRAPPER` for a single row, `INCLUDE_NULL_VALUES` when nulls matter, and `ROOT('Name')` to label arrays.
 * **Prompting & REST Calls:** Put grounding rules in `system`, use low `temperature` (`0.2–0.5`), and call **`sp_invoke_external_rest_endpoint`** (requires `EXECUTE ANY EXTERNAL ENDPOINT`; on SQL Server 2025 enable via `sp_configure 'external rest endpoint enabled', 1; RECONFIGURE;`). Extract the answer from **`$.result.choices[0].message.content`**.
@@ -725,11 +803,13 @@ END;
 | Query past prices as of any point in time | **Temporal Table** (`FOR SYSTEM_TIME AS OF`) |
 | Tamper-evident logs that block `UPDATE`/`DELETE` | **Append-Only Ledger Table** (`APPEND_ONLY = ON`) |
 | Variable-length graph traversal | **`SHORTEST_PATH`** + **`FOR PATH`** |
+| Enable Microsoft Copilot in Fabric | **F2+/P1+ capacity** + **Tenant-level setting ON** |
 | Encrypt files/backups on disk automatically | **TDE** |
 | Stop DBAs from reading sensitive columns | **Always Encrypted** (CMK in Key Vault) |
 | Mask data for support, show full data to Finance | **Dynamic Data Masking** + `GRANT UNMASK` |
 | Isolate tenants/managers to their own rows | **Row-Level Security** (`FILTER` + `BLOCK` predicates) |
 | Private `10.x.x.x` VNet access, no public IPs | **Azure Private Endpoint** |
+| Unlock modern IQP features after migrating older DB | **Upgrade `COMPATIBILITY_LEVEL`** (with Query Store ON) |
 | Fix slow query after deploy with zero code change | **Query Store** (`sp_query_store_force_plan` / `set_hints`) |
 | Prevent data loss during `SqlPackage` publish | **`/p:BlockOnPossibleDataLoss=true`** |
 | Passwordless GitHub Actions `.dacpac` deploy | **OIDC (`id-token: write`)** + **`azure/sql-action`** |
@@ -737,8 +817,10 @@ END;
 | Full before-and-after values for ETL/audit | **Change Data Capture (CDC)** |
 | Sub-second streaming of changes to Event Hubs | **Change Event Streaming (CES)** |
 | Pass DAB user claims to SQL `SESSION_CONTEXT()` | **`"set-session-context": true`** |
+| Stop attackers from mapping DAB GraphQL schema in prod | **`"allow-introspection": false`** |
 | Scale-to-zero hosting for Data API Builder | **Azure Container Apps** |
 | Safe AI agent DB access with no raw SQL/DDL | **SQL MCP Server** (`/mcp` in DAB) |
+| Which columns to exclude from vector embeddings | **Surrogate IDs/GUIDs, high-churn numbers, and PII** |
 | Exact vector search (< 50k rows) vs. fast ANN (millions) | **`VECTOR_DISTANCE` (ENN)** vs. **`VECTOR_SEARCH` (`TOP_N`) + DiskANN** |
 | Keep table writable after creating DiskANN index | **`ALLOW_STALE_VECTOR_INDEX = ON`** |
 | Combine semantic meaning + exact SKU/keyword search | **Hybrid Search** (`VECTOR_SEARCH` + `FREETEXTTABLE` + **RRF**) |
