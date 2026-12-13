@@ -826,3 +826,294 @@ END;
 | Combine semantic meaning + exact SKU/keyword search | **Hybrid Search** (`VECTOR_SEARCH` + `FREETEXTTABLE` + **RRF**) |
 | Cut LLM latency & TPM costs for repeat questions | **Semantic Caching** (`VECTOR_DISTANCE < 0.08`) |
 | Extract grounded LLM reply from REST call | **`JSON_VALUE(@response, '$.result.choices[0].message.content')`** |
+
+
+
+
+
+# DP-800 Study Guide: Developing AI-Enabled Database Solutions
+
+---
+
+## Domain 1: Design & Develop Database Solutions (35–40%)
+
+### 1. T-SQL Query Logic, Joins & Filtering
+* **Joins & Filtering Trap:** Putting a `WHERE` filter on the right-hand table of a `LEFT JOIN` silently turns it into an `INNER JOIN` (because unmatched `NULL` rows get filtered out). Always put right-table conditions inside the `ON` clause, or filter for `IS NULL` when finding missing records.
+* **CTEs (`WITH`):** Use Common Table Expressions to break complex queries into clean, named, readable steps.
+* **Aggregations & `HAVING`:** Functions like `SUM()` and `COUNT()` collapse rows into one bucket per group. Use `WHERE` *before* grouping to filter raw rows, and `HAVING` *after* `GROUP BY` to filter aggregated buckets.
+* **Window Functions:** `ROW_NUMBER()` assigns a strict `1, 2, 3...` sequence per partition (always unique, even on ties), whereas `RANK()` and `DENSE_RANK()` assign equal numbers to ties.
+* **`NOT EXISTS` vs. `NOT IN`:** Always use `NOT EXISTS` instead of `NOT IN`. If a `NOT IN` subquery returns even a single `NULL`, the entire outer query returns **zero rows**.
+* **Existence Checks:** Use `IF EXISTS (SELECT 1 ...)` for fast existence checks without retrieving actual column data.
+* **Set Operators & Comparisons:** `UNION` removes duplicates (slower); `UNION ALL` keeps all rows (faster). `<>` means "not equal to".
+* **Dynamic SQL & Error Handling:**
+  * Build dynamic queries with `DECLARE @sql NVARCHAR(MAX) = N'...'` and run them safely with `EXEC sp_executesql`. Always pass external values as parameters to prevent SQL injection.
+  * `SET XACT_ABORT ON` forces the entire transaction to roll back immediately on a runtime error.
+  * `TRY...CATCH` catches errors with severity 11–19, but **skips** warnings and informational messages (severity 10 or lower).
+  * Avoid non-deterministic functions like `GETDATE()` inside critical transactional logic or computed columns where deterministic behavior is required.
+* **Programmability Objects:**
+  * **Schemas:** Logical containers for objects (`Security.fn_CheckUser` = `Schema.Object`).
+  * **Procedures & Views:** Use `CREATE OR ALTER` for idempotent deployments. Avoid multi-statement Table-Valued Functions (TVFs)—they act as a "black box" to the query optimizer and cause poor execution plans.
+  * **Indexed Views:** Require `WITH SCHEMABINDING` (locks underlying table columns so they cannot be dropped) and `COUNT_BIG(*)` so SQL Server can maintain aggregations automatically without recomputing.
+
+### 2. Specialized Tables & Partitioning
+* **Temporal Tables (`SYSTEM_VERSIONING = ON`):** Automatically tracks full row history in a paired history table using two `DATETIME2 GENERATED ALWAYS AS ROW START/END HIDDEN NOT NULL` columns (`SysStartTime`, `SysEndTime`).
+  * Query a point in time: `FOR SYSTEM_TIME AS OF '2026-01-01'`
+  * Query all history: `FOR SYSTEM_TIME ALL`
+* **Ledger Tables (`LEDGER = ON`):** Cryptographically protects data against tampering. `APPEND_ONLY = ON` blocks updates and deletes. Verify integrity against stored digests using `sys.sp_verify_database_ledger_from_digest_storage`.
+* **Graph Tables (`AS NODE` / `AS EDGE`):** Models many-to-many relationships using internal `$node_id`, `$from_id`, and `$to_id` columns. Traverse relationships with `MATCH(p1-(k1)->p2-(k2)->p3)`. Use `ON DELETE CASCADE` on edge tables to automatically remove edges when a connected node is deleted.
+* **Temp Objects:** Stored in `tempdb`.
+* **Table Partitioning (The Cupboard Analogy):** Splits one massive table into smaller physical units ("drawers") while keeping it looking like one logical table.
+  1. **Partition Function (`CREATE PARTITION FUNCTION`):** Defines the split boundary values.
+     * `RANGE RIGHT`: Boundary value becomes the **first** value of the **next** partition (e.g., `'2026-02-01'` goes into Drawer 2).
+     * `RANGE LEFT`: Boundary value becomes the **last** value of the **earlier** partition.
+     * *Formula:* Number of partitions = `Number of split points + 1`.
+  2. **Partition Scheme (`CREATE PARTITION SCHEME`):** Maps each partition to filegroups (e.g., `ALL TO ([PRIMARY])`). Never drop a partition scheme to delete old data—it defines storage layout and will break the table.
+  3. **Maintenance Operations:** Check partition placement with `$PARTITION.FunctionName(value)`. Add boundaries with `SPLIT` (after `ALTER PARTITION SCHEME ... NEXT USED`), remove boundaries with `MERGE`, empty a single partition fast with `TRUNCATE`, or move a partition instantly to another table with `SWITCH`.
+  4. **Indexing Rule:** Any unique non-clustered index on a partitioned table **must include the partition column** in its key.
+
+### 3. Indexing & Storage Architecture
+| Index Type | Best Use Case | Key Behavior |
+| :--- | :--- | :--- |
+| **Clustered Rowstore (B-Tree)** | OLTP single-row lookups, point updates, small table joins. | Orders the physical table by the key. |
+| **Non-Clustered Rowstore** | Filtering/sorting on non-key columns. | Put equality (`=`) columns first, range/sort columns second, and display-only columns in `INCLUDE` to avoid **Key Lookups** and **Sort** operators. |
+| **Filtered Non-Clustered** | Indexing only a subset of rows (e.g., `WHERE TaxNumber IS NOT NULL`). | Enables unique indexes that ignore `NULL`s; smaller and faster. |
+| **Clustered Columnstore** | Data warehousing, large table scans, batch loads, aggregations. | High compression, batch-mode execution, aggregate pushdown. Small inserts land in a rowstore **Delta Store** until a tuple mover compresses a full rowgroup. |
+| **Non-Clustered Columnstore** | Real-time operational analytics (HTAP) on a live OLTP table. | Analytics queries read the columnstore copy without blocking OLTP rowstore writes. |
+
+### 4. JSON, Regular Expressions, Fuzzy Matching & Full-Text Search
+* **Native `JSON` Data Type:** Stores JSON in binary format (`ALTER TABLE Product ADD Desc JSON`). Validate text columns with `CHECK (ISJSON(col) = 1)`.
+* **JSON Functions:**
+  * `JSON_VALUE(col, '$.path')`: Extracts a single scalar value (`NVARCHAR(4000)`). Use `strict $.path` to throw an error if missing; default `lax` mode returns `NULL`.
+  * `JSON_QUERY(col, '$.path')`: Extracts nested JSON objects or arrays.
+  * `OPENJSON(payload, '$.items')` with `CROSS APPLY`: Shreds a JSON array into relational rows.
+  * `WITHOUT_ARRAY_WRAPPER`: Removes outer `[` `]` brackets when formatting JSON output.
+  * **Indexing JSON:** Create a computed column using `JSON_VALUE(...) PERSISTED` so SQL Server materializes the value on disk and allows standard B-Tree indexing without re-parsing JSON on every scan.
+* **Regular Expressions (SQL Server 2025 / Azure SQL):**
+  * Functions: `REGEXP_LIKE`, `REGEXP_SUBSTR` (extract match), `REGEXP_INSTR` (match position), `REGEXP_SPLIT_TO_TABLE` (split string into rows).
+  * **Data Type Trap:** Regex functions do **not** support `NVARCHAR(MAX)`—cast to `NVARCHAR(4000)` first.
+  * **Patterns:** `^` (start), `$` (end), `\d` (digit), `\D` (non-digit), `^\d{10}$` (exact 10 digits), `\+.*@` (literal `+` up to `@`).
+* **String Similarity & Dates:**
+  * `EDIT_DISTANCE`: Minimum character edits to turn one string into another. `EDIT_DISTANCE_SIMILARITY`: Similarity score from `0` to `100`.
+  * `DATEDIFF(datepart, start, end)`: Counts boundary crossings (`year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`).
+  * `DATETIMEOFFSET`: Stores date, time, and UTC time zone offset together.
+* **Full-Text Search:**
+  * `CONTAINSTABLE`: Exact/prefix keyword search; returns a `RANK` score (`0` to `1000`).
+  * `FREETEXTTABLE`: Meaning-based search matching inflectional word forms and synonyms.
+
+### 5. AI-Assisted Development & MCP
+* **GitHub Copilot in SSMS / VS:** Runs strictly under the **developer's active database connection and login identity**—it has no elevated background service permissions.
+* **Custom Instructions Precedence:** Personal instructions override repository instructions (`.github/copilot-instructions.md`). Repository instructions can be disabled in editor settings (`extensions` -> `github.copilot`). Path-specific `.instructions.md` files use `applyTo` globs; omitting `.instructions.md` prevents recognition.
+* **MCP (Model Context Protocol):**
+  * Configure repository-scoped MCP servers in `.mcp.json` (e.g., `api.githubcopilot.com/mcp` to authenticate via OAuth and access repo tools).
+  * In Microsoft Fabric, an MCP endpoint binds a connection directly to a specific warehouse/database item.
+  * Fabric Copilot requires two admin switches: **Copilot usage** (turns it on) and **Cross-geo processing** (if Azure OpenAI processes data outside your region).
+
+---
+
+## Domain 2: Secure, Optimize, & Deploy Solutions (35–40%)
+
+### 1. Security Layers (Who Sees What & Where)
+| Feature | What It Protects | Key Exam Rules |
+| :--- | :--- | :--- |
+| **Transparent Data Encryption (TDE)** | Data files, transaction logs, and backups **at rest on disk**. | Zero app changes; anyone with query access still sees plaintext rows. |
+| **Dynamic Data Masking (DDM)** | Obfuscates column values in query output for non-privileged users. | Data is still stored in **plaintext** on disk; privileged users see real values. |
+| **Row-Level Security (RLS)** | Filters which **rows** a user can access. | Uses an inline TVF (`1` or `0`) + Security Policy (`FILTER PREDICATE` for reads/updates/deletes; `BLOCK PREDICATE` for writes) referencing `USER_NAME()` or `SESSION_CONTEXT()`. **Evaluated before DDM.** |
+| **Always Encrypted** | Protects sensitive columns in transit, at rest, and in memory—**even from DBAs**. | Keys sit outside SQL Server (e.g., Azure Key Vault / app server). App needs `Column Encryption Setting=Enabled` and must pass comparison values as **parameters**. <br>• **Deterministic:** Same ciphertext for same plaintext; supports `=`, `JOIN`, `GROUP BY`, `DISTINCT`.<br>• **Randomized:** Highest security; supports display only (no filtering/grouping). |
+
+### 2. Identity, RBAC, Auditing & Networking
+* **Azure RBAC vs. Database Access:**
+  * RBAC follows `Who (Identity) + What (Role) + Where (Scope: Management Group -> Subscription -> Resource Group -> Resource)`. Inheritance flows downward.
+  * **SQL DB Contributor:** Manages Azure infrastructure (create/delete/scale DBs) but **cannot** log in or read/write table data.
+  * **Entra ID Auth:** Map contained DB users with `CREATE USER [name] FROM EXTERNAL PROVIDER` and assign roles (`db_datareader`, `db_datawriter`, `db_ddladmin`, or custom roles). `DENY` always overrides `GRANT`.
+  * **Granular Permissions:** `GRANT SELECT ON SCHEMA::Sales TO [AnalystRole]`; `GRANT EXECUTE ON dbo.usp_GetOrders TO [AppRole]`; `GRANT VIEW SERVER PERFORMANCE STATE` (for support agents viewing DMVs).
+* **Auditing & Compliance:**
+  * Server-level (`ALTER SERVER AUDIT SPECIFICATION`) and database-level (`ALTER AUDIT SPECIFICATION`) track events like `BATCH_COMPLETED`, `LOGIN_CHANGE`, and `SCHEMA_OBJECT_ACCESS` to Log Analytics, Storage (`Retention = 0` means unlimited), or Event Hubs.
+  * Azure SQL includes Microsoft Defender for SQL (SQL injection/anomaly threat detection), Data Classification (sensitivity labels), Vulnerability Assessments, and Azure Policy (GDPR/HIPAA/SOC2 compliance).
+* **Firewall Rule (`0.0.0.0` to `0.0.0.0`):** Enables **"Allow Azure services and resources to access this server"** (required for services like Azure Container Apps hosting DAB to reach Azure SQL).
+
+### 3. Azure Diagnostic Settings (Monitoring & Routing Telemetry)
+An Azure **Diagnostic Setting** is a control-plane configuration on a source Azure resource (such as an Azure SQL Database) that routes **resource logs** and **platform metrics** to monitoring destinations. Resource logs are **not** collected by default until you create a diagnostic setting.
+
+* **Direction & Limits:** Diagnostic settings always route **from a source resource to a destination** (`Log Analytics Workspace`, `Storage Account`, or `Event Hub`). A destination must already exist, a single setting allows at most one of each destination type, and each resource supports up to **5** diagnostic settings.
+* **Cost Control:** Select only needed log categories, and avoid exporting `AllMetrics` to Log Analytics unless you need log queries on metric data (platform metrics are already available in Metrics Explorer without a diagnostic setting).
+* **Configured via Azure Control Plane (not T-SQL):** Use Azure CLI, PowerShell, Bicep/ARM, or Azure Policy rather than T-SQL.
+
+```bash
+# Create a diagnostic setting on an Azure SQL Database sending logs and metrics to Log Analytics
+az monitor diagnostic-settings create \
+  --name "sqldb-diag-to-law" \
+  --resource "/subscriptions/<sub-id>/resourceGroups/<rg-name>/providers/Microsoft.Sql/servers/<server-name>/databases/<db-name>" \
+  --workspace "/subscriptions/<sub-id>/resourceGroups/<rg-name>/providers/Microsoft.OperationalInsights/workspaces/<law-name>" \
+  --logs '[{"categoryGroup":"allLogs","enabled":true}]' \
+  --metrics '[{"category":"AllMetrics","enabled":true}]'
+
+# Verify configured diagnostic settings on the resource
+az monitor diagnostic-settings list \
+  --resource "/subscriptions/<sub-id>/resourceGroups/<rg-name>/providers/Microsoft.Sql/servers/<server-name>/databases/<db-name>"
+```
+
+### 4. Concurrency, Deadlocks & Performance Troubleshooting
+* **Isolation Levels:**
+  * **Read Committed (Default):** Releases shared read locks immediately after reading each row (consistent only per statement).
+  * **Read Committed Snapshot (RCSI):** Uses row versioning in `tempdb`—readers never block writers and writers never block readers across the database.
+  * **Repeatable Read:** Holds read locks until the transaction ends (prevents updates/deletes on read rows, but allows new phantom inserts).
+  * **Serializable:** Holds **range locks**, blocking even new inserts within the queried range.
+  * **Snapshot:** Gives the entire transaction a consistent point-in-time copy of data without blocking writers.
+* **Deadlocks (Error 1205):**
+  * Caused by two sessions updating tables in opposite orders.
+  * **Fix:** Access tables in the **exact same order** in every stored procedure, and keep transactions short and atomic (do not split commits). `DEADLOCK_PRIORITY` only chooses the victim; it does not prevent deadlocks.
+* **Diagnostic DMVs & Tools:**
+  * `sys.dm_exec_sessions`: All connected sessions and logins (`status = 'sleeping'` + `open_transaction_count = 1` = idle blocker holding an open transaction).
+  * `sys.dm_exec_requests`: Active running requests, CPU time, logical reads, wait types (`LCK_M_X` = waiting for exclusive write lock; `LCK_M_S` = waiting for shared read lock), and `blocking_session_id`.
+  * `sys.dm_exec_sql_text(sql_handle)` & `sys.dm_exec_input_buffer(session_id, NULL)`: Retrieve the actual SQL text/command via `OUTER APPLY`.
+  * `sys.dm_exec_query_stats`: Cumulative CPU/IO stats for cached query plans.
+  * `sys.dm_db_missing_index_details` / `sys.dm_db_wait_stats`: Aggregated missing index hints and server wait bottlenecks.
+  * **Query Store:** Captures query text, plans, and runtime stats (`sys.query_store_runtime_stats_interval`, `avg_cpu_time`). Force a known-good plan with `EXEC sp_query_store_force_plan` or enable `FORCE_LAST_GOOD_PLAN` automatic tuning.
+  * **Execution Plans & Integrity:** `SET SHOWPLAN_XML ON` returns estimated plans without running the query. `MAXDOP = 8` caps parallelism per query. `DBCC CHECKDB` verifies physical/logical database corruption.
+
+### 5. Change Capture & Event-Driven Pipelines
+| Mechanism | How It Works | Best For |
+| :--- | :--- | :--- |
+| **Triggers (`AFTER` / `INSTEAD OF`)** | Runs synchronously **inside** the write transaction (`DISABLE TRIGGER` turns off without dropping; DDL triggers fire on schema changes). | Immediate validation or blocking (`INSTEAD OF` replaces the original statement). **Avoid** calling external APIs inside triggers or `BEGIN TRANSACTION`—it holds locks and slows OLTP writes. |
+| **Change Tracking (CT)** | Lightweight tracker recording **which** rows changed (`ALTER DATABASE ... SET CHANGE_TRACKING = ON`, then `ALTER TABLE ... ENABLE CHANGE_TRACKING`). | Incremental syncs (e.g., regenerating embeddings for changed rows) and **Azure Functions SQL Triggers** (configured via `Sql_Trigger_PollingIntervalMs` and `Sql_Trigger_MaxBatchSize`). |
+| **Change Data Capture (CDC)** | Asynchronously reads transaction logs to capture **before/after** row values without blocking writes (`EXEC sys.sp_cdc_enable_db`, `@support_net_changes = 1`). Available on Azure SQL S3+. | Full audit history, ETL pipelines, and streaming incremental updates to external systems. |
+| **Change Event Streaming (CES)** | Streams row changes directly to **Azure Event Hubs** in near real time (requires **Azure Event Hubs Data Sender** RBAC role). | Cloud-native event-driven architectures without polling. |
+
+### 6. CI/CD (SDK-Style SQL Projects) & Data API Builder (DAB)
+* **SDK-Style SQL Projects & `SqlPackage`:**
+  * Compiled with `dotnet build` to produce a `.dacpac` and validate schema models at build time.
+  * Reference system objects using `Microsoft.SqlServer.Dacpacs.Azure.Master` (Azure SQL) or `Microsoft.SqlServer.Dacpacs.Master` (SQL Server). Cross-database views use SQLCMD variables (`$(OtherDb)`).
+  * Pre-deployment scripts can include other files using `:r .\script.sql`.
+  * **GitHub Actions:** Trigger workflows with `on: pull_request:` or check branch with `if: github.ref == 'refs/heads/main'`. Create PRs via CLI with `gh pr create`.
+  * **`SqlPackage.exe` Actions:**
+    * `/Action:Extract` -> Generates a `.dacpac` from a live database.
+    * `/Action:DriftReport` -> Detects manual schema changes made outside CI/CD.
+    * `/Action:DeployReport` -> Previews planned changes before publishing.
+    * `/Action:Publish` -> Incrementally updates target schema (use `/p:DoNotDropObjectTypes=Users` to preserve environment-specific users).
+* **Data API Builder (DAB) & Fabric GraphQL:**
+  * Initialize config: `dab init --database-type mssql --connection-string "..."`. Override settings per environment using `dab-config.<DAB_ENVIRONMENT>.json`.
+  * **Endpoints:** REST (`https://<base>/api/<entity>`) and GraphQL (`operation` property maps stored procedures to `query` or `mutation`).
+  * **Auth & Roles:** Built-in `anonymous` (no token; default for local `stdio` MCP) and `authenticated` (valid Entra ID token). Custom roles require the role claim in the JWT **and** the HTTP header `X-MS-API-ROLE: <RoleName>`.
+  * **Permissions & Policies:** Tables support `read, create, update, delete`; stored procedures support `execute`. Use `fields.exclude` to hide columns from responses, and `policy.database` (e.g., `@item.SellerId eq @claims.userId`) to inject automatic `WHERE` filters (tables only).
+  * **Telemetry & Caching:** Configure `runtime.telemetry.application-insights` for logs; use **L1+L2** cache levels when sharing cached responses across multiple container instances (`L1` alone is single-instance memory only).
+  * **Fabric GraphQL Permissions:** Users need **Execute** (to run queries/mutations) plus **Read/Write** on the underlying warehouse/database; **View/Edit** permissions allow modifying the GraphQL API item itself.
+
+---
+
+## Domain 3: Implement AI Capabilities in Database Solutions (25–30%)
+
+### 1. External Models & Authentication
+* **Creating External Models:** `CREATE EXTERNAL MODEL` defines an embedding endpoint (currently accepts `MODEL_TYPE = EMBEDDINGS`).
+  * Requires `ALTER ANY EXTERNAL MODEL` to create/modify and `GRANT EXECUTE ON EXTERNAL MODEL::[name] TO [user]` to run.
+  * **Security Best Practice:** Use `WITH (IDENTITY = 'MANAGED IDENTITY', SECRET = '{"resource-id":"..."}')` (passing the canonical Azure resource ID) instead of hardcoding plaintext API keys.
+  * **Local Inference (SQL Server 2025):** Supports local **ONNX Runtime** deployment pointing to a local disk model path for air-gapped or low-latency embedding generation.
+
+### 2. Chunking, Vectors & Normalization
+* **Chunking Text:** `AI_GENERATE_CHUNKS` splits long text into segments using `chunk_size` (exact character count per chunk) and overlap parameters.
+* **Native `VECTOR` Data Type:**
+  * Stores dense float arrays (`VECTOR(1536)`). Defaults to `float32` (**4 bytes per dimension**; e.g., 1,536 dims = ~6 KB, up to 64 KB max) unless `float16` is specified.
+  * Check vector magnitude with `VECTOR_NORM(embedding, 'norm2')` (Euclidean L2 norm = `1.0` for normalized vectors).
+
+### 3. Vector Search (ENN vs. ANN) & Evaluation Metrics
+| Approach | T-SQL Function | Index Required? | Accuracy & Speed Trade-off |
+| :--- | :--- | :--- | :--- |
+| **Exact Nearest Neighbor (ENN / kNN)** | `VECTOR_DISTANCE('cosine', col, @vec)` (used in `SELECT`, `WHERE`, `ORDER BY`) | **No** | Compares every row (**100% exact**). Smaller value = more similar. Best for small tables or pre-filtered subsets. |
+| **Approximate Nearest Neighbor (ANN)** | `VECTOR_SEARCH(TABLE = ..., COLUMN = ..., SIMILAR_TO = @vec, METRIC = 'cosine')` (used in `FROM` clause) | **Yes** (`CREATE VECTOR INDEX ... ON table(vector_col)`) | Uses DiskANN graph index for **very fast** search on large tables with slight recall trade-off. *(Note: `TOP_N` parameter is deprecated—use `SELECT TOP(n)` instead).* |
+
+* **Search Evaluation Metrics:**
+  * **Precision:** Percentage of returned results that are relevant.
+  * **Mean Reciprocal Rank (MRR):** Measures how high the **first** relevant hit ranks (`1 / rank`).
+* **Azure AI Search Semantic Ranker (Related Pattern):** Requires both `queryType = semantic` and a `semanticConfiguration` targeting the index. Returns **extractive** captions and **extractive** answers (verbatim passages pulled from top documents, not newly generated text).
+
+### 4. Hybrid Search with Reciprocal Rank Fusion (RRF)
+Hybrid search combines **lexical/keyword search** (Full-Text Search via `FREETEXTTABLE` or `CONTAINSTABLE`, which uses BM25 ranking) with **semantic vector search** (`VECTOR_SEARCH` or `VECTOR_DISTANCE`). **Reciprocal Rank Fusion (RRF)** merges both ranked lists by **rank position** rather than raw scores, using the formula:
+
+$$\text{RRF Score} = \sum \frac{1}{k + \text{rank}}$$
+
+where $k$ is a smoothing constant (commonly `60`).
+
+* **Why RRF instead of adding raw scores?** Full-text `RANK` is higher-is-better (`0`–`1000`), whereas vector distance is lower-is-better—adding raw numbers directly mixes incompatible scales and directions.
+* **Use `FULL OUTER JOIN`:** Keeps items that rank well in *only* keyword search or *only* vector search, treating missing rank contributions as `0`.
+* **Apply filters inside each branch:** Put domain filters (such as category, tenant, or active status) in each branch before ranking so both lists score eligible rows.
+
+```sql
+DECLARE @query_text NVARCHAR(400) = N'waterproof trail running shoes';
+DECLARE @query_vec VECTOR(1536) = AI_GENERATE_EMBEDDINGS(@query_text USE MODEL MyEmbeddingModel);
+
+WITH KeywordRanked AS (
+    SELECT
+        ft.[KEY] AS ProductId,
+        ROW_NUMBER() OVER (ORDER BY ft.[RANK] DESC) AS kw_rank
+    FROM FREETEXTTABLE(dbo.Products, Description, @query_text) AS ft
+    INNER JOIN dbo.Products AS p ON p.ProductId = ft.[KEY]
+    WHERE p.IsActive = 1
+),
+VectorRanked AS (
+    SELECT
+        v.ProductId,
+        ROW_NUMBER() OVER (ORDER BY v.distance ASC) AS vec_rank
+    FROM (
+        SELECT TOP (50) WITH APPROXIMATE
+            p.ProductId,
+            r.distance
+        FROM VECTOR_SEARCH(
+            TABLE = dbo.Products AS p,
+            COLUMN = Embedding,
+            SIMILAR_TO = @query_vec,
+            METRIC = 'cosine'
+        ) AS r
+        WHERE p.IsActive = 1
+        ORDER BY r.distance ASC
+    ) AS v
+)
+SELECT TOP (10)
+    COALESCE(k.ProductId, v.ProductId) AS ProductId,
+    p.ProductName,
+    COALESCE(1.0 / (60 + k.kw_rank), 0.0) + COALESCE(1.0 / (60 + v.vec_rank), 0.0) AS rrf_score
+FROM KeywordRanked AS k
+FULL OUTER JOIN VectorRanked AS v
+    ON k.ProductId = v.ProductId
+INNER JOIN dbo.Products AS p
+    ON p.ProductId = COALESCE(k.ProductId, v.ProductId)
+ORDER BY rrf_score DESC;
+```
+
+### 5. Database-Driven RAG with `sp_invoke_external_rest_endpoint`
+`sp_invoke_external_rest_endpoint` lets T-SQL call external HTTPS REST APIs directly—such as an Azure OpenAI chat completion endpoint to generate a grounded RAG answer from retrieved rows. It is enabled by default in Azure SQL Database and SQL database in Fabric, while SQL Server 2025 / Azure SQL Managed Instance requires enabling `external rest endpoint enabled` via `sp_configure`.
+
+* **Never run inside an open transaction (`BEGIN TRANSACTION`):** Holding locks or open transactions while waiting on an external network call blocks concurrency and can exhaust connection/worker resources.
+* **Authentication (`@credential`):** Reference a `DATABASE SCOPED CREDENTIAL` (often using `IDENTITY = 'Managed Identity'` or `'HTTPEndpointHeaders'`) rather than hardcoding API keys in SQL code.
+* **Important Parameters:** `@url` (`NVARCHAR(4000)`), `@method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`; default `POST`), `@payload` (`NVARCHAR(MAX)`), `@headers`, `@timeout` (`1` to `230` seconds; default `30`), `@retry_count` (`0` to `10`; default `0`), and `@response OUTPUT` (`NVARCHAR(MAX)`).
+
+```sql
+-- 1. Create a database-scoped credential (example using Managed Identity)
+CREATE DATABASE SCOPED CREDENTIAL [https://my-openai.openai.azure.com]
+    WITH IDENTITY = 'Managed Identity';
+GO
+
+-- 2. Call outside any explicit transaction for a RAG prompt
+DECLARE @url NVARCHAR(4000) = N'https://my-openai.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01';
+DECLARE @payload NVARCHAR(MAX) = JSON_OBJECT(
+    'messages': JSON_ARRAY(
+        JSON_OBJECT('role': 'system', 'content': 'Answer using only the provided context.'),
+        JSON_OBJECT('role': 'user', 'content': 'Context: DiskANN provides approximate nearest neighbor search. Question: What does VECTOR_SEARCH use?')
+    ),
+    'temperature': 0.2
+);
+DECLARE @response NVARCHAR(MAX);
+DECLARE @return_code INT;
+
+EXEC @return_code = sys.sp_invoke_external_rest_endpoint
+    @url = @url,
+    @method = N'POST',
+    @payload = @payload,
+    @credential = [https://my-openai.openai.azure.com],
+    @timeout = 60,
+    @retry_count = 2,
+    @response = @response OUTPUT;
+
+-- 3. Parse HTTP status and model reply from JSON response
+SELECT
+    @return_code AS proc_return_code,
+    JSON_VALUE(@response, '$.result.choices[0].message.content') AS rag_answer;
+```
