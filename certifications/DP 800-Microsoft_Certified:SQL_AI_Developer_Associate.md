@@ -1117,3 +1117,34 @@ SELECT
     @return_code AS proc_return_code,
     JSON_VALUE(@response, '$.result.choices[0].message.content') AS rag_answer;
 ```
+A schema is a logical container used to organize database objects, such as:
+
+Tables
+Views
+Stored procedures
+Functions
+
+Think of a schema like a folder inside your database.
+SQL Server already provides a common default schema called dbo.
+
+Without our custom schema, we might create:
+
+dbo.Documents
+dbo.DocumentChunks
+dbo.Vendors
+dbo.PurchaseOrders
+dbo.Products
+
+Everything would be grouped under dbo.
+
+That's valid SQL, but it becomes harder to organize a large ERP application.
+
+With separate schemas:
+
+ai.Documents
+ai.DocumentChunks
+ 
+procurement.Vendors
+procurement.PurchaseOrders
+ 
+inventory.Products
